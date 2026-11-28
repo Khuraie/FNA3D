@@ -4548,8 +4548,6 @@ static void OPENGL_GetTextureData2D(
 	uint8_t *dataPtr = (uint8_t*) data;
 	FNA3D_Command cmd;
 
-	SDL_assert(renderer->supports_NonES3);
-
 	if (renderer->threadID != SDL_GetCurrentThreadID())
 	{
 		cmd.type = FNA3D_COMMAND_GETTEXTUREDATA2D;
@@ -4562,6 +4560,22 @@ static void OPENGL_GetTextureData2D(
 		cmd.getTextureData2D.data = data;
 		cmd.getTextureData2D.dataLength = dataLength;
 		ForceToMainThread(renderer, &cmd);
+		return;
+	}
+
+	glTexture = (OpenGLTexture*) texture;
+	if (!renderer->supports_NonES3)
+	{
+		/* ES 3 has no glGetTexImage. RGBA8 textures can be read through a framebuffer. */
+		if (
+			level == 0 &&
+			glTexture->format == FNA3D_SURFACEFORMAT_COLOR &&
+			w > 0 && h > 0 && w <= dataLength / 4 / h &&
+			OPENGL_INTERNAL_ReadTargetIfApplicable(driverData, texture, level, data, x, y, w, h)
+		) {
+			return;
+		}
+		FNA3D_LogError("OpenGL ES GetData requires a level-zero RGBA8 texture and a sufficient destination buffer.");
 		return;
 	}
 
@@ -4578,7 +4592,6 @@ static void OPENGL_GetTextureData2D(
 		return;
 	}
 
-	glTexture = (OpenGLTexture*) texture;
 	textureWidth = glTexture->twod.width >> level;
 	textureHeight = glTexture->twod.height >> level;
 	BindTexture(renderer, glTexture);
@@ -5000,6 +5013,46 @@ static void OPENGL_AddDisposeVertexBuffer(
 	}
 }
 
+static uint8_t OPENGL_INTERNAL_TryMapBufferUpload(
+	OpenGLRenderer *renderer,
+	GLenum target,
+	int32_t offsetInBytes,
+	uint64_t uploadBytes,
+	const void *data,
+	FNA3D_SetDataOptions options
+) {
+	GLbitfield flags;
+	void *mapped;
+
+	if (!renderer->supports_ARB_map_buffer_range || uploadBytes == 0)
+	{
+		return 0;
+	}
+	if (options == FNA3D_SETDATAOPTIONS_NOOVERWRITE)
+	{
+		flags = GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT;
+	}
+	else if (renderer->useES3 && options == FNA3D_SETDATAOPTIONS_DISCARD)
+	{
+		/* Discard makes the previous buffer contents undefined. Let GLES choose
+		 * fresh storage while preserving the same offset and bytes to upload.
+		 */
+		flags = GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT;
+	}
+	else
+	{
+		return 0;
+	}
+
+	mapped = renderer->glMapBufferRange(target, (GLintptr) offsetInBytes, (GLsizeiptr) uploadBytes, flags);
+	if (mapped == NULL)
+	{
+		return 0;
+	}
+	SDL_memcpy(mapped, data, uploadBytes);
+	return renderer->glUnmapBuffer(target);
+}
+
 static void OPENGL_SetVertexBufferData(
 	FNA3D_Renderer *driverData,
 	FNA3D_Buffer *buffer,
@@ -5033,32 +5086,20 @@ static void OPENGL_SetVertexBufferData(
 
 	/* FIXME: Staging buffer for elementSizeInBytes < vertexStride! */
 
-	if (	options == FNA3D_SETDATAOPTIONS_NOOVERWRITE &&
-		renderer->supports_ARB_map_buffer_range	)
+	if (OPENGL_INTERNAL_TryMapBufferUpload(renderer, GL_ARRAY_BUFFER, offsetInBytes, uploadBytes, data, options))
 	{
-		void *ptr = renderer->glMapBufferRange(
-			GL_ARRAY_BUFFER,
-			(GLintptr) offsetInBytes,
-			(GLsizeiptr) uploadBytes,
-			GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT
-		);
-		if (ptr != NULL)
+		if (renderer->perfDiagnosticsEnabled)
 		{
-			SDL_memcpy(ptr, data, uploadBytes);
-			renderer->glUnmapBuffer(GL_ARRAY_BUFFER);
-			if (renderer->perfDiagnosticsEnabled)
-			{
-				renderer->perfMapWrites += 1;
-				renderer->perfMapBytes += uploadBytes;
-				renderer->perfTotalMapWrites += 1;
-				renderer->perfTotalMapBytes += uploadBytes;
-				renderer->perfVertexUploadCalls += 1;
-				renderer->perfVertexUploadBytes += uploadBytes;
-				renderer->perfTotalVertexUploadCalls += 1;
-				renderer->perfTotalVertexUploadBytes += uploadBytes;
-			}
-			return;
+			renderer->perfMapWrites += 1;
+			renderer->perfMapBytes += uploadBytes;
+			renderer->perfTotalMapWrites += 1;
+			renderer->perfTotalMapBytes += uploadBytes;
+			renderer->perfVertexUploadCalls += 1;
+			renderer->perfVertexUploadBytes += uploadBytes;
+			renderer->perfTotalVertexUploadCalls += 1;
+			renderer->perfTotalVertexUploadBytes += uploadBytes;
 		}
+		return;
 	}
 
 	if (options == FNA3D_SETDATAOPTIONS_DISCARD)
@@ -5257,32 +5298,20 @@ static void OPENGL_SetIndexBufferData(
 
 	BindIndexBuffer(renderer, glBuffer->handle);
 
-	if (	options == FNA3D_SETDATAOPTIONS_NOOVERWRITE &&
-		renderer->supports_ARB_map_buffer_range	)
+	if (OPENGL_INTERNAL_TryMapBufferUpload(renderer, GL_ELEMENT_ARRAY_BUFFER, offsetInBytes, uploadBytes, data, options))
 	{
-		void *ptr = renderer->glMapBufferRange(
-			GL_ELEMENT_ARRAY_BUFFER,
-			(GLintptr) offsetInBytes,
-			(GLsizeiptr) uploadBytes,
-			GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT
-		);
-		if (ptr != NULL)
+		if (renderer->perfDiagnosticsEnabled)
 		{
-			SDL_memcpy(ptr, data, uploadBytes);
-			renderer->glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
-			if (renderer->perfDiagnosticsEnabled)
-			{
-				renderer->perfMapWrites += 1;
-				renderer->perfMapBytes += uploadBytes;
-				renderer->perfTotalMapWrites += 1;
-				renderer->perfTotalMapBytes += uploadBytes;
-				renderer->perfIndexUploadCalls += 1;
-				renderer->perfIndexUploadBytes += uploadBytes;
-				renderer->perfTotalIndexUploadCalls += 1;
-				renderer->perfTotalIndexUploadBytes += uploadBytes;
-			}
-			return;
+			renderer->perfMapWrites += 1;
+			renderer->perfMapBytes += uploadBytes;
+			renderer->perfTotalMapWrites += 1;
+			renderer->perfTotalMapBytes += uploadBytes;
+			renderer->perfIndexUploadCalls += 1;
+			renderer->perfIndexUploadBytes += uploadBytes;
+			renderer->perfTotalIndexUploadCalls += 1;
+			renderer->perfTotalIndexUploadBytes += uploadBytes;
 		}
+		return;
 	}
 
 	if (options == FNA3D_SETDATAOPTIONS_DISCARD)

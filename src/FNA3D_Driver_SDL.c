@@ -324,6 +324,9 @@ typedef struct SDLGPU_TextureHandle /* Cast from FNA3D_Texture* */
 	SDL_GPUTexture *texture;
 	SDL_GPUTextureCreateInfo createInfo;
 	uint8_t boundAsRenderTarget;
+#ifdef SDL_PLATFORM_ANDROID
+	SDL_AtomicInt hasBeenSampled;
+#endif
 } SDLGPU_TextureHandle;
 
 typedef struct SDLGPU_Renderbuffer /* Cast from FNA3D_Renderbuffer* */
@@ -737,15 +740,30 @@ static void SDLGPU_INTERNAL_BeginRenderPass(
 	SDLGPU_Renderer* renderer
 );
 
+static bool SDLGPU_INTERNAL_CanCycleRenderTarget(SDLGPU_TextureHandle *target)
+{
+#ifdef SDL_PLATFORM_ANDROID
+	/* Each in-flight copy of a 2880x1920 RGBA8 target costs over 21 MiB
+	 * of shared RAM. Let Vulkan synchronize writes to large attachments. */
+	if ((uint64_t) target->createInfo.width * target->createInfo.height >= 1024 * 1024)
+	{
+		return false;
+	}
+#endif
+	return !target->boundAsRenderTarget;
+}
+
 static void SDLGPU_INTERNAL_EndRenderPass(
 	SDLGPU_Renderer *renderer
 ) {
-	/* If we got to EndRenderPass without actually making a new render pass,
-	 * we're looking at a clear-only pass, so just forcibly start it so we
-	 * can have the clear execute instead of silently discarding it.
-	 * -flibit
+	/* Only pending clears need a pass without draws. A target switch or the
+	 * reset after submission can also set needNewRenderPass on its own.
 	 */
-	if (renderer->needNewRenderPass)
+	if (renderer->needNewRenderPass && (
+		renderer->shouldClearColorOnBeginPass ||
+		renderer->shouldClearDepthOnBeginPass ||
+		renderer->shouldClearStencilOnBeginPass
+	))
 	{
 		SDLGPU_INTERNAL_BeginRenderPass(renderer);
 	}
@@ -847,9 +865,8 @@ static void SDLGPU_INTERNAL_BeginRenderPass(
 		}
 
 		colorAttachmentInfos[i].cycle =
-			renderer->nextRenderPassColorAttachments[i]->boundAsRenderTarget || colorAttachmentInfos[i].load_op == SDL_GPU_LOADOP_LOAD ?
-				false :
-				true; /* cycle if we can, it's fast! */
+			colorAttachmentInfos[i].load_op != SDL_GPU_LOADOP_LOAD &&
+			SDLGPU_INTERNAL_CanCycleRenderTarget(renderer->nextRenderPassColorAttachments[i]);
 
 		if (renderer->nextRenderPassColorResolves[i] != NULL)
 		{
@@ -909,9 +926,9 @@ static void SDLGPU_INTERNAL_BeginRenderPass(
 		depthStencilAttachmentInfo.stencil_store_op = SDL_GPU_STOREOP_STORE;
 
 		depthStencilAttachmentInfo.cycle =
-			renderer->nextRenderPassDepthStencilAttachment->boundAsRenderTarget || depthStencilAttachmentInfo.load_op == SDL_GPU_LOADOP_LOAD || depthStencilAttachmentInfo.stencil_load_op == SDL_GPU_LOADOP_LOAD ?
-				false :
-				true; /* Cycle if we can! */
+			depthStencilAttachmentInfo.load_op != SDL_GPU_LOADOP_LOAD &&
+			depthStencilAttachmentInfo.stencil_load_op != SDL_GPU_LOADOP_LOAD &&
+			SDLGPU_INTERNAL_CanCycleRenderTarget(renderer->nextRenderPassDepthStencilAttachment);
 
 		/* FIXME: Do we want to default to 0 when the render pass load op isn't clear? */
 		depthStencilAttachmentInfo.clear_depth = renderer->clearDepthValue;
@@ -1944,6 +1961,12 @@ static void SDLGPU_VerifyVertexSampler(
 		return;
 	}
 
+#ifdef SDL_PLATFORM_ANDROID
+	if (!SDL_GetAtomicInt(&textureHandle->hasBeenSampled))
+	{
+		SDL_SetAtomicInt(&textureHandle->hasBeenSampled, 1);
+	}
+#endif
 	if (textureHandle->texture != renderer->vertexTextureSamplerBindings[index].texture)
 	{
 		renderer->vertexTextureSamplerBindings[index].texture = textureHandle->texture;
@@ -2013,6 +2036,12 @@ static void SDLGPU_VerifySampler(
 		return;
 	}
 
+#ifdef SDL_PLATFORM_ANDROID
+	if (!SDL_GetAtomicInt(&textureHandle->hasBeenSampled))
+	{
+		SDL_SetAtomicInt(&textureHandle->hasBeenSampled, 1);
+	}
+#endif
 	if (textureHandle->texture != renderer->fragmentTextureSamplerBindings[index].texture)
 	{
 		renderer->fragmentTextureSamplerBindings[index].texture = textureHandle->texture;
@@ -2648,6 +2677,9 @@ static SDLGPU_TextureHandle* SDLGPU_INTERNAL_CreateTextureWithHandle(
 	textureHandle->texture = texture;
 	textureHandle->createInfo = textureCreateInfo;
 	textureHandle->boundAsRenderTarget = 0;
+#ifdef SDL_PLATFORM_ANDROID
+	SDL_SetAtomicInt(&textureHandle->hasBeenSampled, 0);
+#endif
 
 	return textureHandle;
 }
@@ -3117,6 +3149,15 @@ static void SDLGPU_SetTextureData2D(
 		(h == textureHandle->createInfo.height) &&
 		(textureHandle->createInfo.layer_count_or_depth <= 1) &&
 		(textureHandle->createInfo.num_levels <= 1);
+#ifdef SDL_PLATFORM_ANDROID
+	/* SDL's initial layout transition can still reference a newly created
+	 * texture. Upload in place until a draw could depend on its contents. */
+	if (textureHandle->createInfo.usage == SDL_GPU_TEXTUREUSAGE_SAMPLER &&
+		!SDL_GetAtomicInt(&textureHandle->hasBeenSampled))
+	{
+		cycleTexture = false;
+	}
+#endif
 
 	SDLGPU_INTERNAL_SetTextureData(
 		(SDLGPU_Renderer*) driverData,
