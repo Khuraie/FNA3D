@@ -541,6 +541,7 @@ typedef struct SDLGPU_Renderer
 	uint8_t shouldClearColorOnBeginPass;
 
 	SDL_FColor clearColorValue;
+	uint8_t discardColorOnNextPass;
 
 	/* Defer render pass settings */
 	SDLGPU_TextureHandle *nextRenderPassColorAttachments[MAX_RENDERTARGET_BINDINGS];
@@ -554,7 +555,7 @@ typedef struct SDLGPU_Renderer
 	uint8_t renderTargetInUse;
 
 	uint8_t needNewGraphicsPipeline;
-	uint8_t needUniformUpdate;
+	uint8_t dirtyUniformStages;
 	int32_t currentVertexBufferBindingsIndex;
 
 	SDL_GPUGraphicsPipeline *currentGraphicsPipeline;
@@ -632,6 +633,7 @@ typedef struct SDLGPU_Renderer
 	uint32_t textureUploadCycleCount;
 
 	SDL_GPUTransferBuffer *bufferUploadBuffer;
+	uint8_t *bufferUploadMappedPtr;
 	uint32_t bufferUploadBufferOffset;
 	uint32_t bufferUploadCycleCount;
 
@@ -652,6 +654,13 @@ typedef struct SDLGPU_Renderer
 	MOJOSHADER_effect *currentEffect;
 	const MOJOSHADER_effectTechnique *currentTechnique;
 	uint32_t currentPass;
+	uint8_t lastAppliedEffectValid;
+	uint8_t *lastEffectVertParamSnapshot;
+	uint32_t lastEffectVertParamSnapshotCapacity;
+	uint32_t lastEffectVertParamSnapshotSize;
+	uint8_t *lastEffectFragParamSnapshot;
+	uint32_t lastEffectFragParamSnapshotCapacity;
+	uint32_t lastEffectFragParamSnapshotSize;
 
 	/* Dummy Samplers */
 
@@ -716,9 +725,24 @@ static void SDLGPU_INTERNAL_BeginCopyPass(
 	}
 }
 
+static void SDLGPU_INTERNAL_UnmapBufferUploadBuffer(
+	SDLGPU_Renderer *renderer
+) {
+	if (renderer->bufferUploadMappedPtr != NULL)
+	{
+		SDL_UnmapGPUTransferBuffer(
+			renderer->device,
+			renderer->bufferUploadBuffer
+		);
+		renderer->bufferUploadMappedPtr = NULL;
+	}
+}
+
 static void SDLGPU_INTERNAL_EndCopyPass(
 	SDLGPU_Renderer *renderer
 ) {
+	SDLGPU_INTERNAL_UnmapBufferUploadBuffer(renderer);
+
 	if (renderer->copyPass != NULL)
 	{
 		SDL_EndGPUCopyPass(
@@ -901,7 +925,9 @@ static void SDLGPU_INTERNAL_BeginRenderPass(
 		colorAttachmentInfos[i].load_op =
 			renderer->shouldClearColorOnBeginPass ?
 				SDL_GPU_LOADOP_CLEAR :
-				SDL_GPU_LOADOP_LOAD;
+				(renderer->discardColorOnNextPass ?
+					SDL_GPU_LOADOP_DONT_CARE :
+					SDL_GPU_LOADOP_LOAD);
 
 		/* We always have to store just in case changing render state breaks the render pass. */
 		/* FIXME: perhaps there is a way around this? */
@@ -1019,6 +1045,7 @@ static void SDLGPU_INTERNAL_BeginRenderPass(
 	SDLGPU_INTERNAL_UpdateViewport(renderer);
 
 	renderer->shouldClearColorOnBeginPass = 0;
+	renderer->discardColorOnNextPass = 0;
 
 	renderer->needNewGraphicsPipeline = 1;
 }
@@ -1047,7 +1074,7 @@ static void SDLGPU_INTERNAL_ResetRenderCommandBufferState(
 	renderer->activePassHasDepthStencil = 0;
 	renderer->currentGraphicsPipeline = NULL;
 	renderer->needNewGraphicsPipeline = 1;
-	renderer->needUniformUpdate = 1;
+	renderer->dirtyUniformStages = 0x3;
 	renderer->lastVertexUniformSize = 0;
 	renderer->lastFragmentUniformSize = 0;
 	renderer->boundVertexBufferCount = 0;
@@ -1367,6 +1394,7 @@ static void SDLGPU_INTERNAL_PrepareRenderPassClear(
 	if (clearColor)
 	{
 		renderer->shouldClearColorOnBeginPass = 1;
+		renderer->discardColorOnNextPass = 0;
 		renderer->clearColorValue.r = color->x;
 		renderer->clearColorValue.g = color->y;
 		renderer->clearColorValue.b = color->z;
@@ -1435,7 +1463,7 @@ static void SDLGPU_SetRenderTargets(
 	int32_t numRenderTargets,
 	FNA3D_Renderbuffer *depthStencilBuffer,
 	FNA3D_DepthFormat depthFormat,
-	uint8_t preserveTargetContents /* ignored */
+	uint8_t preserveTargetContents
 ) {
 	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
 	SDLGPU_TextureHandle *newColorAttachments[MAX_RENDERTARGET_BINDINGS];
@@ -1530,6 +1558,20 @@ static void SDLGPU_SetRenderTargets(
 
 	if (sameTargets)
 	{
+		if (
+			preserveTargetContents == 0 &&
+			renderer->renderPass == NULL &&
+			!renderer->shouldClearColorOnBeginPass
+		) {
+			renderer->discardColorOnNextPass = 1;
+			if (newDepthStencil != NULL)
+			{
+				newDepthStencil->hasValidDepthContents = 0;
+				newDepthStencil->hasValidStencilContents = 0;
+				newDepthStencil->pendingDepthClear = 0;
+				newDepthStencil->pendingStencilClear = 0;
+			}
+		}
 		return;
 	}
 
@@ -1548,6 +1590,14 @@ static void SDLGPU_SetRenderTargets(
 	renderer->nextRenderPassMultisampleCount = newMultisampleCount;
 	renderer->nextRenderPassDepthStencilAttachment = newDepthStencil;
 	renderer->renderTargetInUse = newRenderTargetInUse;
+	renderer->discardColorOnNextPass = (preserveTargetContents == 0) ? 1 : 0;
+	if (preserveTargetContents == 0 && newDepthStencil != NULL)
+	{
+		newDepthStencil->hasValidDepthContents = 0;
+		newDepthStencil->hasValidStencilContents = 0;
+		newDepthStencil->pendingDepthClear = 0;
+		newDepthStencil->pendingStencilClear = 0;
+	}
 
 	renderer->needNewRenderPass = 1;
 }
@@ -2088,31 +2138,149 @@ static uint32_t SDLGPU_INTERNAL_PackUniformBuffer(
 	return offset;
 }
 
-static void SDLGPU_INTERNAL_UpdateUniformBuffers(
-	SDLGPU_Renderer *renderer
+static void SDLGPU_INTERNAL_PushStageUniforms(
+	SDLGPU_Renderer *renderer,
+	MOJOSHADER_sdlShaderData *shaderData,
+	const float *regF,
+	const int *regI,
+	const unsigned char *regB,
+	uint8_t **lastData,
+	uint32_t *lastCapacity,
+	uint32_t *lastSize,
+	bool isVertex
 ) {
-	MOJOSHADER_sdlShaderData *vertShaderData, *fragShaderData;
-	float *vsf, *psf;
-	int *vsi, *psi;
-	unsigned char *vsb, *psb;
-	int vsSize, psSize;
+	int uniformSize = MOJOSHADER_sdlGetUniformBufferSize(shaderData);
+	const MOJOSHADER_parseData *pd;
+	uint32_t uSize;
+	uint32_t packed;
 
-	if (!renderer->needUniformUpdate || renderer->currentGraphicsPipeline == NULL)
+	if (uniformSize <= 0)
 	{
 		return;
 	}
 
-	MOJOSHADER_sdlGetBoundShaderData(
-		renderer->mojoshaderContext,
-		&vertShaderData,
-		&fragShaderData
+	uSize = (uint32_t) uniformSize;
+	pd = MOJOSHADER_sdlGetShaderParseData(shaderData);
+
+	/* Fast path for single contiguous float/int uniform (e.g. SpriteEffect MatrixTransform):
+	 * compare and push directly from MojoShader's register file without staging copy. */
+	if (
+		pd->uniform_count == 1 &&
+		(pd->uniforms[0].type == MOJOSHADER_UNIFORM_FLOAT ||
+		 pd->uniforms[0].type == MOJOSHADER_UNIFORM_INT)
+	) {
+		const int32_t index = pd->uniforms[0].index;
+		const int32_t arrayCount = pd->uniforms[0].array_count;
+		const int32_t size = arrayCount ? arrayCount : 1;
+		const uint8_t *srcData = (pd->uniforms[0].type == MOJOSHADER_UNIFORM_FLOAT) ?
+			(const uint8_t*) &regF[4 * index] :
+			(const uint8_t*) &regI[4 * index];
+		packed = (uint32_t) size * 16u;
+
+		if (
+			*lastSize == packed &&
+			*lastData != NULL &&
+			SDL_memcmp(*lastData, srcData, packed) == 0
+		) {
+			return;
+		}
+
+		if (isVertex)
+		{
+			SDL_PushGPUVertexUniformData(
+				renderer->renderCommandBuffer,
+				0,
+				srcData,
+				packed
+			);
+		}
+		else
+		{
+			SDL_PushGPUFragmentUniformData(
+				renderer->renderCommandBuffer,
+				0,
+				srcData,
+				packed
+			);
+		}
+
+		if (SDLGPU_INTERNAL_EnsureUniformBufferCapacity(lastData, lastCapacity, packed))
+		{
+			SDL_memcpy(*lastData, srcData, packed);
+			*lastSize = packed;
+		}
+		else
+		{
+			*lastSize = 0;
+		}
+		return;
+	}
+
+	if (
+		!SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
+			&renderer->uniformStagingBuffer,
+			&renderer->uniformStagingCapacity,
+			uSize
+		)
+	) {
+		return;
+	}
+
+	packed = SDLGPU_INTERNAL_PackUniformBuffer(
+		renderer,
+		shaderData,
+		regF, regI, regB
 	);
 
-	vsSize = MOJOSHADER_sdlGetUniformBufferSize(vertShaderData);
-	psSize = MOJOSHADER_sdlGetUniformBufferSize(fragShaderData);
-	if (vsSize <= 0 && psSize <= 0)
+	if (
+		*lastSize == packed &&
+		*lastData != NULL &&
+		SDL_memcmp(*lastData, renderer->uniformStagingBuffer, packed) == 0
+	) {
+		return;
+	}
+
+	if (isVertex)
 	{
-		renderer->needUniformUpdate = 0;
+		SDL_PushGPUVertexUniformData(
+			renderer->renderCommandBuffer,
+			0,
+			renderer->uniformStagingBuffer,
+			packed
+		);
+	}
+	else
+	{
+		SDL_PushGPUFragmentUniformData(
+			renderer->renderCommandBuffer,
+			0,
+			renderer->uniformStagingBuffer,
+			packed
+		);
+	}
+
+	/* Swap staging and lastData buffers to avoid an extra full-buffer memcpy. */
+	{
+		uint8_t *tmpPtr = *lastData;
+		uint32_t tmpCap = *lastCapacity;
+		*lastData = renderer->uniformStagingBuffer;
+		*lastCapacity = renderer->uniformStagingCapacity;
+		renderer->uniformStagingBuffer = tmpPtr;
+		renderer->uniformStagingCapacity = tmpCap;
+		*lastSize = packed;
+	}
+}
+
+static void SDLGPU_INTERNAL_UpdateUniformBuffers(
+	SDLGPU_Renderer *renderer
+) {
+	float *vsf, *psf;
+	int *vsi, *psi;
+	unsigned char *vsb, *psb;
+	uint8_t dirty = renderer->dirtyUniformStages;
+
+	if (dirty == 0 || renderer->currentGraphicsPipeline == NULL)
+	{
 		return;
 	}
 
@@ -2122,80 +2290,34 @@ static void SDLGPU_INTERNAL_UpdateUniformBuffers(
 		&psf, &psi, &psb
 	);
 
-	if (vsSize > 0)
+	if ((dirty & 0x1) != 0)
 	{
-		uint32_t uSize = (uint32_t) vsSize;
-		if (
-			SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
-				&renderer->uniformStagingBuffer,
-				&renderer->uniformStagingCapacity,
-				uSize
-			) &&
-			SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
-				&renderer->lastVertexUniformData,
-				&renderer->lastVertexUniformCapacity,
-				uSize
-			)
-		) {
-			uint32_t packed = SDLGPU_INTERNAL_PackUniformBuffer(
-				renderer,
-				vertShaderData,
-				vsf, vsi, vsb
-			);
-			if (
-				renderer->lastVertexUniformSize != packed ||
-				SDL_memcmp(renderer->lastVertexUniformData, renderer->uniformStagingBuffer, packed) != 0
-			) {
-				SDL_PushGPUVertexUniformData(
-					renderer->renderCommandBuffer,
-					0,
-					renderer->uniformStagingBuffer,
-					packed
-				);
-				SDL_memcpy(renderer->lastVertexUniformData, renderer->uniformStagingBuffer, packed);
-				renderer->lastVertexUniformSize = packed;
-			}
-		}
+		SDLGPU_INTERNAL_PushStageUniforms(
+			renderer,
+			renderer->currentVertexShader,
+			vsf, vsi, vsb,
+			&renderer->lastVertexUniformData,
+			&renderer->lastVertexUniformCapacity,
+			&renderer->lastVertexUniformSize,
+			true
+		);
 	}
 
-	if (psSize > 0)
+	if ((dirty & 0x2) != 0)
 	{
-		uint32_t uSize = (uint32_t) psSize;
-		if (
-			SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
-				&renderer->uniformStagingBuffer,
-				&renderer->uniformStagingCapacity,
-				uSize
-			) &&
-			SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
-				&renderer->lastFragmentUniformData,
-				&renderer->lastFragmentUniformCapacity,
-				uSize
-			)
-		) {
-			uint32_t packed = SDLGPU_INTERNAL_PackUniformBuffer(
-				renderer,
-				fragShaderData,
-				psf, psi, psb
-			);
-			if (
-				renderer->lastFragmentUniformSize != packed ||
-				SDL_memcmp(renderer->lastFragmentUniformData, renderer->uniformStagingBuffer, packed) != 0
-			) {
-				SDL_PushGPUFragmentUniformData(
-					renderer->renderCommandBuffer,
-					0,
-					renderer->uniformStagingBuffer,
-					packed
-				);
-				SDL_memcpy(renderer->lastFragmentUniformData, renderer->uniformStagingBuffer, packed);
-				renderer->lastFragmentUniformSize = packed;
-			}
-		}
+		SDLGPU_INTERNAL_PushStageUniforms(
+			renderer,
+			renderer->currentFragmentShader,
+			psf, psi, psb,
+			&renderer->lastFragmentUniformData,
+			&renderer->lastFragmentUniformCapacity,
+			&renderer->lastFragmentUniformSize,
+			false
+		);
 	}
 
 	MOJOSHADER_sdlUnmapUniformBufferMemory(renderer->mojoshaderContext);
-	renderer->needUniformUpdate = 0;
+	renderer->dirtyUniformStages = 0;
 }
 
 static void SDLGPU_INTERNAL_BindGraphicsPipeline(
@@ -2243,7 +2365,7 @@ static void SDLGPU_INTERNAL_BindGraphicsPipeline(
 			) {
 				renderer->needVertexSamplerBind = 1;
 			}
-			renderer->needUniformUpdate = 1;
+			renderer->dirtyUniformStages |= 0x1;
 		}
 
 		if (fragShaderData != renderer->currentFragmentShader)
@@ -2262,7 +2384,7 @@ static void SDLGPU_INTERNAL_BindGraphicsPipeline(
 			) {
 				renderer->needFragmentSamplerBind = 1;
 			}
-			renderer->needUniformUpdate = 1;
+			renderer->dirtyUniformStages |= 0x2;
 		}
 
 		renderer->currentVertexShader = vertShaderData;
@@ -3112,6 +3234,7 @@ static void SDLGPU_INTERNAL_FreeTextureHandle(
 		) {
 			renderer->nextRenderPassColorAttachments[i] = NULL;
 			renderer->nextRenderPassColorResolves[i] = NULL;
+			renderer->discardColorOnNextPass = 0;
 			renderer->needNewRenderPass = 1;
 		}
 	}
@@ -3985,33 +4108,68 @@ static void SDLGPU_INTERNAL_SetBufferData(
 			renderer->device,
 			&transferBufferCreateInfo
 		);
+		if (transferBuffer == NULL)
+		{
+			FNA3D_LogError("Failed to create temporary buffer transfer buffer: %s", SDL_GetError());
+			SDL_UnlockMutex(renderer->copyPassMutex);
+			return;
+		}
 		usingTemporaryTransferBuffer = true;
 		transferCycle = false;
 		transferOffset = 0;
-	}
-	else if (
-		renderer->bufferUploadBufferOffset + dataLength >= TRANSFER_BUFFER_SIZE
-	) {
-		if (renderer->bufferUploadCycleCount < MAX_UPLOAD_CYCLE_COUNT)
+		dst = (uint8_t*) SDL_MapGPUTransferBuffer(renderer->device, transferBuffer, false);
+		if (dst == NULL)
 		{
-			/* Cycle transfer buffer if necessary */
-			transferCycle = true;
-			renderer->bufferUploadCycleCount += 1;
-			renderer->bufferUploadBufferOffset = 0;
-			transferOffset = 0;
+			FNA3D_LogError("Failed to map temporary buffer transfer buffer: %s", SDL_GetError());
+			SDL_ReleaseGPUTransferBuffer(renderer->device, transferBuffer);
+			SDL_UnlockMutex(renderer->copyPassMutex);
+			return;
 		}
-		else
-		{
-			/* We cycled transfers a lot, send the upload commands to reduce further transfer memory usage */
-			SDLGPU_INTERNAL_FlushUploadCommands(renderer);
-			transferCycle = true;
-			transferOffset = 0;
-		}
+		SDL_memcpy(dst, data, dataLength);
+		SDL_UnmapGPUTransferBuffer(renderer->device, transferBuffer);
 	}
+	else
+	{
+		if (
+			renderer->bufferUploadBufferOffset + dataLength >= TRANSFER_BUFFER_SIZE
+		) {
+			if (renderer->bufferUploadCycleCount < MAX_UPLOAD_CYCLE_COUNT)
+			{
+				/* Cycle transfer buffer if necessary */
+				SDLGPU_INTERNAL_UnmapBufferUploadBuffer(renderer);
+				transferCycle = true;
+				renderer->bufferUploadCycleCount += 1;
+				renderer->bufferUploadBufferOffset = 0;
+				transferOffset = 0;
+			}
+			else
+			{
+				/* We cycled transfers a lot, send the upload commands to reduce further transfer memory usage */
+				SDLGPU_INTERNAL_FlushUploadCommands(renderer);
+				transferCycle = true;
+				transferOffset = 0;
+			}
+		}
 
-	dst = (uint8_t*) SDL_MapGPUTransferBuffer(renderer->device, transferBuffer, transferCycle);
-	SDL_memcpy(dst + transferOffset, data, dataLength);
-	SDL_UnmapGPUTransferBuffer(renderer->device, transferBuffer);
+		/* Keep bufferUploadBuffer mapped across the active copy pass; EndCopyPass unmaps once. */
+		if (transferCycle || renderer->bufferUploadMappedPtr == NULL)
+		{
+			SDLGPU_INTERNAL_UnmapBufferUploadBuffer(renderer);
+			renderer->bufferUploadMappedPtr = (uint8_t*) SDL_MapGPUTransferBuffer(
+				renderer->device,
+				renderer->bufferUploadBuffer,
+				transferCycle
+			);
+		}
+		dst = renderer->bufferUploadMappedPtr;
+		if (dst == NULL)
+		{
+			FNA3D_LogError("Failed to map buffer transfer buffer: %s", SDL_GetError());
+			SDL_UnlockMutex(renderer->copyPassMutex);
+			return;
+		}
+		SDL_memcpy(dst + transferOffset, data, dataLength);
+	}
 
 	transferLocation.transfer_buffer = transferBuffer;
 	transferLocation.offset = transferOffset;
@@ -4540,6 +4698,7 @@ static void SDLGPU_AddDisposeEffect(
 		renderer->currentEffect = NULL;
 		renderer->currentTechnique = NULL;
 		renderer->currentPass = 0;
+		renderer->lastAppliedEffectValid = 0;
 	}
 	MOJOSHADER_deleteEffect(effectData);
 	SDL_free(gpuEffect);
@@ -4554,6 +4713,211 @@ static void SDLGPU_SetEffectTechnique(
 	MOJOSHADER_effectSetTechnique(gpuEffect->effect, technique);
 }
 
+typedef enum SDLGPU_ParamSnapshotResult
+{
+	SDLGPU_PARAM_SNAPSHOT_UNCHANGED = 0,
+	SDLGPU_PARAM_SNAPSHOT_CHANGED = 1,
+	SDLGPU_PARAM_SNAPSHOT_UNTRACKABLE = 2
+} SDLGPU_ParamSnapshotResult;
+
+static bool SDLGPU_INTERNAL_ComputeShaderParamBytes(
+	const MOJOSHADER_effect *effect,
+	const MOJOSHADER_effectShader *raw,
+	uint32_t *outTotalBytes
+) {
+	uint32_t total = 0;
+	uint32_t i;
+
+	if (raw == NULL || raw->shader == NULL)
+	{
+		*outTotalBytes = 0;
+		return true;
+	}
+	if (raw->is_preshader || effect->param_count < 0)
+	{
+		return false;
+	}
+
+	for (i = 0; i < raw->param_count; i += 1)
+	{
+		uint32_t p = raw->params[i];
+		const MOJOSHADER_effectValue *val;
+		uint32_t bytes;
+
+		if (p >= (uint32_t) effect->param_count)
+		{
+			return false;
+		}
+		val = &effect->params[p].value;
+		if (val->type.parameter_class == MOJOSHADER_SYMCLASS_OBJECT)
+		{
+			continue;
+		}
+		bytes = val->value_count * 4u;
+		if (bytes > 0 && val->values == NULL)
+		{
+			return false;
+		}
+		if (bytes > 0xFFFFFFFFu - total)
+		{
+			return false;
+		}
+		total += bytes;
+	}
+
+	for (i = 0; i < raw->preshader_param_count; i += 1)
+	{
+		uint32_t p = raw->preshader_params[i];
+		const MOJOSHADER_effectValue *val;
+		uint32_t bytes;
+
+		if (p >= (uint32_t) effect->param_count)
+		{
+			return false;
+		}
+		val = &effect->params[p].value;
+		if (val->type.parameter_class == MOJOSHADER_SYMCLASS_OBJECT)
+		{
+			continue;
+		}
+		bytes = val->value_count * 4u;
+		if (bytes > 0 && val->values == NULL)
+		{
+			return false;
+		}
+		if (bytes > 0xFFFFFFFFu - total)
+		{
+			return false;
+		}
+		total += bytes;
+	}
+
+	*outTotalBytes = total;
+	return true;
+}
+
+static SDLGPU_ParamSnapshotResult SDLGPU_INTERNAL_SyncShaderParamSnapshot(
+	const MOJOSHADER_effect *effect,
+	const MOJOSHADER_effectShader *raw,
+	uint8_t **snapshot,
+	uint32_t *snapshotCapacity,
+	uint32_t *snapshotSize,
+	bool compareExisting
+) {
+	uint32_t totalBytes = 0;
+	uint32_t offset = 0;
+	uint32_t i;
+	bool changed;
+
+	if (!SDLGPU_INTERNAL_ComputeShaderParamBytes(effect, raw, &totalBytes))
+	{
+		*snapshotSize = 0;
+		return SDLGPU_PARAM_SNAPSHOT_UNTRACKABLE;
+	}
+
+	if (totalBytes == 0)
+	{
+		bool wasSame = compareExisting && (*snapshotSize == 0);
+		*snapshotSize = 0;
+		return wasSame ? SDLGPU_PARAM_SNAPSHOT_UNCHANGED : SDLGPU_PARAM_SNAPSHOT_CHANGED;
+	}
+
+	if (!SDLGPU_INTERNAL_EnsureUniformBufferCapacity(snapshot, snapshotCapacity, totalBytes))
+	{
+		*snapshotSize = 0;
+		return SDLGPU_PARAM_SNAPSHOT_UNTRACKABLE;
+	}
+
+	changed = !compareExisting || (*snapshotSize != totalBytes);
+
+	for (i = 0; i < raw->param_count; i += 1)
+	{
+		const MOJOSHADER_effectValue *val = &effect->params[raw->params[i]].value;
+		uint32_t bytes;
+		if (val->type.parameter_class == MOJOSHADER_SYMCLASS_OBJECT)
+		{
+			continue;
+		}
+		bytes = val->value_count * 4u;
+		if (bytes == 0)
+		{
+			continue;
+		}
+		if (!changed && SDL_memcmp(*snapshot + offset, val->values, bytes) != 0)
+		{
+			changed = true;
+		}
+		if (changed)
+		{
+			SDL_memcpy(*snapshot + offset, val->values, bytes);
+		}
+		offset += bytes;
+	}
+
+	for (i = 0; i < raw->preshader_param_count; i += 1)
+	{
+		const MOJOSHADER_effectValue *val = &effect->params[raw->preshader_params[i]].value;
+		uint32_t bytes;
+		if (val->type.parameter_class == MOJOSHADER_SYMCLASS_OBJECT)
+		{
+			continue;
+		}
+		bytes = val->value_count * 4u;
+		if (bytes == 0)
+		{
+			continue;
+		}
+		if (!changed && SDL_memcmp(*snapshot + offset, val->values, bytes) != 0)
+		{
+			changed = true;
+		}
+		if (changed)
+		{
+			SDL_memcpy(*snapshot + offset, val->values, bytes);
+		}
+		offset += bytes;
+	}
+
+	*snapshotSize = totalBytes;
+	return changed ? SDLGPU_PARAM_SNAPSHOT_CHANGED : SDLGPU_PARAM_SNAPSHOT_UNCHANGED;
+}
+
+static void SDLGPU_INTERNAL_CaptureEffectParamSnapshot(
+	SDLGPU_Renderer *renderer,
+	const MOJOSHADER_effect *effectData
+) {
+	SDLGPU_ParamSnapshotResult vsRes = SDLGPU_INTERNAL_SyncShaderParamSnapshot(
+		effectData,
+		effectData->current_vert_raw,
+		&renderer->lastEffectVertParamSnapshot,
+		&renderer->lastEffectVertParamSnapshotCapacity,
+		&renderer->lastEffectVertParamSnapshotSize,
+		false
+	);
+	SDLGPU_ParamSnapshotResult psRes = SDLGPU_INTERNAL_SyncShaderParamSnapshot(
+		effectData,
+		effectData->current_pixl_raw,
+		&renderer->lastEffectFragParamSnapshot,
+		&renderer->lastEffectFragParamSnapshotCapacity,
+		&renderer->lastEffectFragParamSnapshotSize,
+		false
+	);
+
+	renderer->lastAppliedEffectValid = (
+		vsRes != SDLGPU_PARAM_SNAPSHOT_UNTRACKABLE &&
+		psRes != SDLGPU_PARAM_SNAPSHOT_UNTRACKABLE
+	) ? 1 : 0;
+
+	if (effectData->current_vert_raw != NULL)
+	{
+		renderer->dirtyUniformStages |= 0x1;
+	}
+	if (effectData->current_pixl_raw != NULL)
+	{
+		renderer->dirtyUniformStages |= 0x2;
+	}
+}
+
 static void SDLGPU_ApplyEffect(
 	FNA3D_Renderer *driverData,
 	FNA3D_Effect *effect,
@@ -4566,14 +4930,63 @@ static void SDLGPU_ApplyEffect(
 	const MOJOSHADER_effectTechnique *technique = gpuEffect->effect->current_technique;
 	uint32_t numPasses;
 
-	renderer->needUniformUpdate = 1;
-
 	if (effectData == renderer->currentEffect)
 	{
 		if (
 			technique == renderer->currentTechnique &&
 			pass == renderer->currentPass
 		) {
+			if (renderer->lastAppliedEffectValid)
+			{
+				SDLGPU_ParamSnapshotResult vsRes = SDLGPU_INTERNAL_SyncShaderParamSnapshot(
+					effectData,
+					effectData->current_vert_raw,
+					&renderer->lastEffectVertParamSnapshot,
+					&renderer->lastEffectVertParamSnapshotCapacity,
+					&renderer->lastEffectVertParamSnapshotSize,
+					true
+				);
+				SDLGPU_ParamSnapshotResult psRes = SDLGPU_INTERNAL_SyncShaderParamSnapshot(
+					effectData,
+					effectData->current_pixl_raw,
+					&renderer->lastEffectFragParamSnapshot,
+					&renderer->lastEffectFragParamSnapshotCapacity,
+					&renderer->lastEffectFragParamSnapshotSize,
+					true
+				);
+
+				if (
+					vsRes == SDLGPU_PARAM_SNAPSHOT_UNCHANGED &&
+					psRes == SDLGPU_PARAM_SNAPSHOT_UNCHANGED
+				) {
+					return;
+				}
+
+				if (
+					vsRes == SDLGPU_PARAM_SNAPSHOT_UNTRACKABLE ||
+					psRes == SDLGPU_PARAM_SNAPSHOT_UNTRACKABLE
+				) {
+					renderer->lastAppliedEffectValid = 0;
+					renderer->dirtyUniformStages = 0x3;
+				}
+				else
+				{
+					if (vsRes == SDLGPU_PARAM_SNAPSHOT_CHANGED)
+					{
+						renderer->dirtyUniformStages |= 0x1;
+					}
+					if (psRes == SDLGPU_PARAM_SNAPSHOT_CHANGED)
+					{
+						renderer->dirtyUniformStages |= 0x2;
+					}
+				}
+			}
+			else
+			{
+				SDLGPU_INTERNAL_CaptureEffectParamSnapshot(renderer, effectData);
+				renderer->dirtyUniformStages = 0x3;
+			}
+
 			MOJOSHADER_effectCommitChanges(
 				renderer->currentEffect
 			);
@@ -4585,6 +4998,7 @@ static void SDLGPU_ApplyEffect(
 		MOJOSHADER_effectBeginPass(renderer->currentEffect, pass);
 		renderer->currentTechnique = technique;
 		renderer->currentPass = pass;
+		SDLGPU_INTERNAL_CaptureEffectParamSnapshot(renderer, effectData);
 
 		return;
 	}
@@ -4605,6 +5019,7 @@ static void SDLGPU_ApplyEffect(
 	renderer->currentEffect = effectData;
 	renderer->currentTechnique = technique;
 	renderer->currentPass = pass;
+	SDLGPU_INTERNAL_CaptureEffectParamSnapshot(renderer, effectData);
 }
 
 static void SDLGPU_BeginPassRestore(
@@ -4616,7 +5031,8 @@ static void SDLGPU_BeginPassRestore(
 	MOJOSHADER_effect *effectData = ((SDLGPU_Effect*) effect)->effect;
 	uint32_t whatever;
 
-	renderer->needUniformUpdate = 1;
+	renderer->lastAppliedEffectValid = 0;
+	renderer->dirtyUniformStages = 0x3;
 	MOJOSHADER_effectBegin(
 			effectData,
 			&whatever,
@@ -4633,7 +5049,8 @@ static void SDLGPU_EndPassRestore(
 	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
 	MOJOSHADER_effect *effectData = ((SDLGPU_Effect*) effect)->effect;
 
-	renderer->needUniformUpdate = 1;
+	renderer->lastAppliedEffectValid = 0;
+	renderer->dirtyUniformStages = 0x3;
 	MOJOSHADER_effectEndPass(effectData);
 	MOJOSHADER_effectEnd(effectData);
 }
@@ -4831,6 +5248,7 @@ static void SDLGPU_DestroyDevice(FNA3D_Device *device)
 		);
 	}
 
+	SDLGPU_INTERNAL_UnmapBufferUploadBuffer(renderer);
 	SDL_ReleaseGPUTransferBuffer(renderer->device, renderer->textureUploadBuffer);
 	SDL_ReleaseGPUTransferBuffer(renderer->device, renderer->bufferUploadBuffer);
 
@@ -4878,6 +5296,8 @@ static void SDLGPU_DestroyDevice(FNA3D_Device *device)
 	SDL_free(renderer->uniformStagingBuffer);
 	SDL_free(renderer->lastVertexUniformData);
 	SDL_free(renderer->lastFragmentUniformData);
+	SDL_free(renderer->lastEffectVertParamSnapshot);
+	SDL_free(renderer->lastEffectFragParamSnapshot);
 
 	MOJOSHADER_sdlDestroyContext(renderer->mojoshaderContext);
 
