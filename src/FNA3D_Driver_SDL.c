@@ -345,6 +345,7 @@ typedef struct SDLGPU_BufferHandle /* Cast from FNA3D_Buffer* */
 {
 	SDL_GPUBuffer *buffer;
 	uint32_t size;
+	uint64_t lastDrawGeneration;
 } SDLGPU_BufferHandle;
 
 typedef struct SamplerStateHashMap
@@ -482,6 +483,7 @@ static inline SDL_GPUGraphicsPipeline *GraphicsPipelineHashTable_Fetch(
 			key.depthStencilState.b == e->depthStencilState.b &&
 			key.vertexBufferBindingsIndex == e->vertexBufferBindingsIndex &&
 			key.primitiveType == e->primitiveType &&
+			key.sampleCount == e->sampleCount &&
 			key.sampleMask == e->sampleMask &&
 			key.vertShader == e->vertShader &&
 			key.fragShader == e->fragShader &&
@@ -549,11 +551,25 @@ typedef struct SDLGPU_Renderer
 	uint8_t renderTargetInUse;
 
 	uint8_t needNewGraphicsPipeline;
+	uint8_t needUniformUpdate;
 	int32_t currentVertexBufferBindingsIndex;
 
 	SDL_GPUGraphicsPipeline *currentGraphicsPipeline;
 	MOJOSHADER_sdlShaderData *currentVertexShader;
 	MOJOSHADER_sdlShaderData *currentFragmentShader;
+
+	uint8_t *uniformStagingBuffer;
+	uint32_t uniformStagingCapacity;
+	uint8_t *lastVertexUniformData;
+	uint32_t lastVertexUniformCapacity;
+	uint32_t lastVertexUniformSize;
+	uint8_t *lastFragmentUniformData;
+	uint32_t lastFragmentUniformCapacity;
+	uint32_t lastFragmentUniformSize;
+
+	uint64_t renderSubmitGeneration;
+	SDL_AtomicInt pendingTextureCycleRebind;
+	SDL_AtomicInt pendingBufferCycleRebind;
 
 	PackedVertexBufferBindingsArray vertexBufferBindingsCache;
 
@@ -561,6 +577,7 @@ typedef struct SDLGPU_Renderer
 
 	/* Vertex buffer bind settings */
 	uint32_t numVertexBindings;
+	uint32_t boundVertexBufferCount;
 	FNA3D_VertexBufferBinding vertexBindings[MAX_BOUND_VERTEX_BUFFERS];
 	FNA3D_VertexElement vertexElements[MAX_BOUND_VERTEX_BUFFERS][MAX_VERTEX_ATTRIBUTES];
 	SDL_GPUBufferBinding vertexBufferBindings[MAX_BOUND_VERTEX_BUFFERS];
@@ -568,12 +585,15 @@ typedef struct SDLGPU_Renderer
 
 	/* Index buffer state shadowing */
 	SDL_GPUBufferBinding indexBufferBinding;
+	SDL_GPUIndexElementSize indexElementSize;
 
 	/* Sampler bind settings */
 	SDL_GPUTextureSamplerBinding vertexTextureSamplerBindings[MAX_VERTEXTEXTURE_SAMPLERS];
+	uint32_t boundVertexSamplerSlots;
 	uint8_t needVertexSamplerBind;
 
 	SDL_GPUTextureSamplerBinding fragmentTextureSamplerBindings[MAX_TEXTURE_SAMPLERS];
+	uint32_t boundFragmentSamplerSlots;
 	uint8_t needFragmentSamplerBind;
 
 	/* Pipeline state */
@@ -780,7 +800,18 @@ static void SDLGPU_INTERNAL_EndRenderPass(
 	renderer->needNewRenderPass = 1;
 	renderer->currentGraphicsPipeline = NULL;
 	renderer->needNewGraphicsPipeline = 1;
-	SDL_zero(renderer->currentBlendConstants);
+	renderer->boundVertexBufferCount = 0;
+	renderer->needVertexBufferBind = 1;
+	renderer->indexBufferBinding.buffer = NULL;
+	renderer->boundVertexSamplerSlots = 0;
+	renderer->boundFragmentSamplerSlots = 0;
+	renderer->needVertexSamplerBind = 1;
+	renderer->needFragmentSamplerBind = 1;
+	/* SDL_BeginGPURenderPass resets Vulkan dynamic blend constants to (1,1,1,1) */
+	renderer->currentBlendConstants.r = 1.0f;
+	renderer->currentBlendConstants.g = 1.0f;
+	renderer->currentBlendConstants.b = 1.0f;
+	renderer->currentBlendConstants.a = 1.0f;
 	renderer->currentStencilReference = 0;
 }
 
@@ -970,11 +1001,20 @@ static void SDLGPU_INTERNAL_ResetRenderCommandBufferState(
 	SDLGPU_Renderer *renderer
 ) {
 	renderer->renderCommandBuffer = SDL_AcquireGPUCommandBuffer(renderer->device);
+	renderer->renderSubmitGeneration += 1;
 
 	/* Reset state */
 	renderer->needNewRenderPass = 1;
+	renderer->currentGraphicsPipeline = NULL;
 	renderer->needNewGraphicsPipeline = 1;
+	renderer->needUniformUpdate = 1;
+	renderer->lastVertexUniformSize = 0;
+	renderer->lastFragmentUniformSize = 0;
+	renderer->boundVertexBufferCount = 0;
 	renderer->needVertexBufferBind = 1;
+	renderer->indexBufferBinding.buffer = NULL;
+	renderer->boundVertexSamplerSlots = 0;
+	renderer->boundFragmentSamplerSlots = 0;
 	renderer->needVertexSamplerBind = 1;
 	renderer->needFragmentSamplerBind = 1;
 }
@@ -1540,22 +1580,14 @@ static SDL_GPUGraphicsPipeline* SDLGPU_INTERNAL_FetchGraphicsPipeline(
 ) {
 	MOJOSHADER_sdlShaderData *vertShader, *fragShader;
 	GraphicsPipelineHash hash;
+	FNA3D_BlendState blendStateForHash;
+	FNA3D_DepthStencilState depthStencilStateForHash;
 	SDL_GPUGraphicsPipeline *pipeline;
 	SDL_GPUGraphicsPipelineCreateInfo createInfo;
 	SDL_GPUColorTargetDescription colorAttachmentDescriptions[MAX_RENDERTARGET_BINDINGS];
-	SDL_GPUVertexBufferDescription *vertexBindings;
-	SDL_GPUVertexAttribute *vertexAttributes;
+	SDL_GPUVertexBufferDescription vertexBindings[MAX_BOUND_VERTEX_BUFFERS];
+	SDL_GPUVertexAttribute vertexAttributes[MAX_BOUND_VERTEX_BUFFERS * MAX_VERTEX_ATTRIBUTES];
 	int32_t i;
-
-	vertexBindings = SDL_malloc(
-		renderer->numVertexBindings *
-		sizeof(SDL_GPUVertexBufferDescription)
-	);
-	vertexAttributes = SDL_malloc(
-		renderer->numVertexBindings *
-		MAX_VERTEX_ATTRIBUTES *
-		sizeof(SDL_GPUVertexAttribute)
-	);
 
 	/* We have to do this to link the vertex attribute modified shader program */
 	SDLGPU_INTERNAL_GenerateVertexInputInfo(
@@ -1572,10 +1604,16 @@ static SDL_GPUGraphicsPipeline* SDLGPU_INTERNAL_FetchGraphicsPipeline(
 		&createInfo.fragment_shader
 	);
 
-	hash.blendState = GetPackedBlendState(renderer->fnaBlendState);
+	/* Blend constants and stencil reference are dynamic state; sampleMask is hashed separately. */
+	blendStateForHash = renderer->fnaBlendState;
+	SDL_zero(blendStateForHash.blendFactor);
+	blendStateForHash.multiSampleMask = 0;
+	hash.blendState = GetPackedBlendState(blendStateForHash);
 
+	depthStencilStateForHash = renderer->fnaDepthStencilState;
+	depthStencilStateForHash.referenceStencil = 0;
 	hash.depthStencilState = GetPackedDepthStencilState(
-		renderer->fnaDepthStencilState
+		depthStencilStateForHash
 	);
 
 	hash.vertexBufferBindingsIndex = renderer->currentVertexBufferBindingsIndex;
@@ -1617,8 +1655,6 @@ static SDL_GPUGraphicsPipeline* SDLGPU_INTERNAL_FetchGraphicsPipeline(
 
 	if (pipeline != NULL)
 	{
-		SDL_free(vertexBindings);
-		SDL_free(vertexAttributes);
 		return pipeline;
 	}
 
@@ -1783,8 +1819,6 @@ static SDL_GPUGraphicsPipeline* SDLGPU_INTERNAL_FetchGraphicsPipeline(
 		&createInfo
 	);
 
-	SDL_free(vertexBindings);
-	SDL_free(vertexAttributes);
 	SDL_stack_free(resourceSetLayoutInfos);
 
 	if (pipeline == NULL)
@@ -1801,6 +1835,267 @@ static SDL_GPUGraphicsPipeline* SDLGPU_INTERNAL_FetchGraphicsPipeline(
 	return pipeline;
 }
 
+static SDL_GPUTexture* SDLGPU_INTERNAL_GetDummyTextureForShaderSlot(
+	SDLGPU_Renderer *renderer,
+	MOJOSHADER_sdlShaderData *shader,
+	int32_t index
+) {
+	int32_t i;
+	if (shader != NULL)
+	{
+		const MOJOSHADER_parseData *pd = MOJOSHADER_sdlGetShaderParseData(shader);
+		if (pd != NULL)
+		{
+			for (i = 0; i < pd->sampler_count; i += 1)
+			{
+				if (pd->samplers[i].index == index)
+				{
+					MOJOSHADER_samplerType samplerType = pd->samplers[i].type;
+					if (samplerType == MOJOSHADER_SAMPLER_2D)
+					{
+						return renderer->dummyTexture2D;
+					}
+					else if (samplerType == MOJOSHADER_SAMPLER_VOLUME)
+					{
+						return renderer->dummyTexture3D;
+					}
+					else
+					{
+						return renderer->dummyTextureCube;
+					}
+				}
+			}
+		}
+	}
+	return renderer->dummyTexture2D;
+}
+
+static inline bool SDLGPU_INTERNAL_IsDummyTexture(
+	SDLGPU_Renderer *renderer,
+	SDL_GPUTexture *texture
+) {
+	return (
+		texture == renderer->dummyTexture2D ||
+		texture == renderer->dummyTexture3D ||
+		texture == renderer->dummyTextureCube
+	);
+}
+
+static bool SDLGPU_INTERNAL_SyncDummySamplerTypes(
+	SDLGPU_Renderer *renderer,
+	MOJOSHADER_sdlShaderData *shader,
+	SDL_GPUTextureSamplerBinding *bindings,
+	uint32_t slotCount
+) {
+	uint32_t i;
+	bool changed = false;
+	for (i = 0; i < slotCount; i += 1)
+	{
+		if (SDLGPU_INTERNAL_IsDummyTexture(renderer, bindings[i].texture))
+		{
+			SDL_GPUTexture *expected = SDLGPU_INTERNAL_GetDummyTextureForShaderSlot(
+				renderer,
+				shader,
+				(int32_t) i
+			);
+			if (bindings[i].texture != expected)
+			{
+				bindings[i].texture = expected;
+				changed = true;
+			}
+		}
+	}
+	return changed;
+}
+
+static bool SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
+	uint8_t **buffer,
+	uint32_t *capacity,
+	uint32_t requiredSize
+) {
+	uint8_t *resized;
+	if (requiredSize <= *capacity)
+	{
+		return true;
+	}
+	resized = (uint8_t*) SDL_realloc(*buffer, requiredSize);
+	if (resized == NULL)
+	{
+		return false;
+	}
+	*buffer = resized;
+	*capacity = requiredSize;
+	return true;
+}
+
+static uint32_t SDLGPU_INTERNAL_PackUniformBuffer(
+	SDLGPU_Renderer *renderer,
+	MOJOSHADER_sdlShaderData *shader,
+	const float *regF,
+	const int *regI,
+	const unsigned char *regB
+) {
+	const MOJOSHADER_parseData *pd = MOJOSHADER_sdlGetShaderParseData(shader);
+	uint32_t offset = 0;
+	int32_t i, j;
+
+	for (i = 0; i < pd->uniform_count; i += 1)
+	{
+		const int32_t index = pd->uniforms[i].index;
+		const int32_t arrayCount = pd->uniforms[i].array_count;
+		const int32_t size = arrayCount ? arrayCount : 1;
+		const uint32_t byteSize = (uint32_t) size * 16;
+
+		switch (pd->uniforms[i].type)
+		{
+			case MOJOSHADER_UNIFORM_FLOAT:
+				SDL_memcpy(
+					renderer->uniformStagingBuffer + offset,
+					&regF[4 * index],
+					byteSize
+				);
+				break;
+
+			case MOJOSHADER_UNIFORM_INT:
+				SDL_memcpy(
+					renderer->uniformStagingBuffer + offset,
+					&regI[4 * index],
+					byteSize
+				);
+				break;
+
+			case MOJOSHADER_UNIFORM_BOOL:
+			{
+				uint32_t *contentsI = (uint32_t*) (renderer->uniformStagingBuffer + offset);
+				SDL_memset(renderer->uniformStagingBuffer + offset, 0, byteSize);
+				for (j = 0; j < size; j += 1)
+				{
+					contentsI[j * 4] = regB[index + j];
+				}
+				break;
+			}
+
+			default:
+				SDL_assert(0 && "Unexpected MojoShader uniform type");
+				break;
+		}
+
+		offset += byteSize;
+	}
+
+	return offset;
+}
+
+static void SDLGPU_INTERNAL_UpdateUniformBuffers(
+	SDLGPU_Renderer *renderer
+) {
+	MOJOSHADER_sdlShaderData *vertShaderData, *fragShaderData;
+	float *vsf, *psf;
+	int *vsi, *psi;
+	unsigned char *vsb, *psb;
+	int vsSize, psSize;
+
+	if (!renderer->needUniformUpdate || renderer->currentGraphicsPipeline == NULL)
+	{
+		return;
+	}
+
+	MOJOSHADER_sdlGetBoundShaderData(
+		renderer->mojoshaderContext,
+		&vertShaderData,
+		&fragShaderData
+	);
+
+	vsSize = MOJOSHADER_sdlGetUniformBufferSize(vertShaderData);
+	psSize = MOJOSHADER_sdlGetUniformBufferSize(fragShaderData);
+	if (vsSize <= 0 && psSize <= 0)
+	{
+		renderer->needUniformUpdate = 0;
+		return;
+	}
+
+	MOJOSHADER_sdlMapUniformBufferMemory(
+		renderer->mojoshaderContext,
+		&vsf, &vsi, &vsb,
+		&psf, &psi, &psb
+	);
+
+	if (vsSize > 0)
+	{
+		uint32_t uSize = (uint32_t) vsSize;
+		if (
+			SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
+				&renderer->uniformStagingBuffer,
+				&renderer->uniformStagingCapacity,
+				uSize
+			) &&
+			SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
+				&renderer->lastVertexUniformData,
+				&renderer->lastVertexUniformCapacity,
+				uSize
+			)
+		) {
+			uint32_t packed = SDLGPU_INTERNAL_PackUniformBuffer(
+				renderer,
+				vertShaderData,
+				vsf, vsi, vsb
+			);
+			if (
+				renderer->lastVertexUniformSize != packed ||
+				SDL_memcmp(renderer->lastVertexUniformData, renderer->uniformStagingBuffer, packed) != 0
+			) {
+				SDL_PushGPUVertexUniformData(
+					renderer->renderCommandBuffer,
+					0,
+					renderer->uniformStagingBuffer,
+					packed
+				);
+				SDL_memcpy(renderer->lastVertexUniformData, renderer->uniformStagingBuffer, packed);
+				renderer->lastVertexUniformSize = packed;
+			}
+		}
+	}
+
+	if (psSize > 0)
+	{
+		uint32_t uSize = (uint32_t) psSize;
+		if (
+			SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
+				&renderer->uniformStagingBuffer,
+				&renderer->uniformStagingCapacity,
+				uSize
+			) &&
+			SDLGPU_INTERNAL_EnsureUniformBufferCapacity(
+				&renderer->lastFragmentUniformData,
+				&renderer->lastFragmentUniformCapacity,
+				uSize
+			)
+		) {
+			uint32_t packed = SDLGPU_INTERNAL_PackUniformBuffer(
+				renderer,
+				fragShaderData,
+				psf, psi, psb
+			);
+			if (
+				renderer->lastFragmentUniformSize != packed ||
+				SDL_memcmp(renderer->lastFragmentUniformData, renderer->uniformStagingBuffer, packed) != 0
+			) {
+				SDL_PushGPUFragmentUniformData(
+					renderer->renderCommandBuffer,
+					0,
+					renderer->uniformStagingBuffer,
+					packed
+				);
+				SDL_memcpy(renderer->lastFragmentUniformData, renderer->uniformStagingBuffer, packed);
+				renderer->lastFragmentUniformSize = packed;
+			}
+		}
+	}
+
+	MOJOSHADER_sdlUnmapUniformBufferMemory(renderer->mojoshaderContext);
+	renderer->needUniformUpdate = 0;
+}
+
 static void SDLGPU_INTERNAL_BindGraphicsPipeline(
 	SDLGPU_Renderer *renderer
 ) {
@@ -1814,39 +2109,66 @@ static void SDLGPU_INTERNAL_BindGraphicsPipeline(
 	);
 
 	if (
-		!renderer->needNewGraphicsPipeline &&
-		renderer->currentVertexShader == vertShaderData &&
-		renderer->currentFragmentShader == fragShaderData
+		renderer->needNewGraphicsPipeline ||
+		renderer->currentVertexShader != vertShaderData ||
+		renderer->currentFragmentShader != fragShaderData
 	) {
-		return;
+		pipeline = SDLGPU_INTERNAL_FetchGraphicsPipeline(renderer);
+
+		if (pipeline != renderer->currentGraphicsPipeline)
+		{
+			SDL_BindGPUGraphicsPipeline(
+				renderer->renderPass,
+				pipeline
+			);
+
+			renderer->currentGraphicsPipeline = pipeline;
+		}
+
+		if (vertShaderData != renderer->currentVertexShader)
+		{
+			uint32_t vertSlots = vertShaderData != NULL ?
+				SDL_min((uint32_t) MOJOSHADER_sdlGetSamplerSlots(vertShaderData), (uint32_t) MAX_VERTEXTEXTURE_SAMPLERS) :
+				0;
+			if (
+				vertSlots > renderer->boundVertexSamplerSlots ||
+				SDLGPU_INTERNAL_SyncDummySamplerTypes(
+					renderer,
+					vertShaderData,
+					renderer->vertexTextureSamplerBindings,
+					vertSlots
+				)
+			) {
+				renderer->needVertexSamplerBind = 1;
+			}
+			renderer->needUniformUpdate = 1;
+		}
+
+		if (fragShaderData != renderer->currentFragmentShader)
+		{
+			uint32_t fragSlots = fragShaderData != NULL ?
+				SDL_min((uint32_t) MOJOSHADER_sdlGetSamplerSlots(fragShaderData), (uint32_t) MAX_TEXTURE_SAMPLERS) :
+				0;
+			if (
+				fragSlots > renderer->boundFragmentSamplerSlots ||
+				SDLGPU_INTERNAL_SyncDummySamplerTypes(
+					renderer,
+					fragShaderData,
+					renderer->fragmentTextureSamplerBindings,
+					fragSlots
+				)
+			) {
+				renderer->needFragmentSamplerBind = 1;
+			}
+			renderer->needUniformUpdate = 1;
+		}
+
+		renderer->currentVertexShader = vertShaderData;
+		renderer->currentFragmentShader = fragShaderData;
+		renderer->needNewGraphicsPipeline = 0;
 	}
 
-	pipeline = SDLGPU_INTERNAL_FetchGraphicsPipeline(renderer);
-
-	if (pipeline != renderer->currentGraphicsPipeline)
-	{
-		SDL_BindGPUGraphicsPipeline(
-			renderer->renderPass,
-			pipeline
-		);
-
-		renderer->currentGraphicsPipeline = pipeline;
-	}
-
-	MOJOSHADER_sdlUpdateUniformBuffers(
-		renderer->mojoshaderContext,
-		renderer->renderCommandBuffer
-	);
-
-	renderer->currentVertexShader = vertShaderData;
-	renderer->currentFragmentShader = fragShaderData;
-
-	/* Reset deferred binding state */
-	renderer->needNewGraphicsPipeline = 0;
-	renderer->needFragmentSamplerBind = 1;
-	renderer->needVertexSamplerBind = 1;
-	renderer->needVertexBufferBind = 1;
-	renderer->indexBufferBinding.buffer = NULL;
+	SDLGPU_INTERNAL_UpdateUniformBuffers(renderer);
 }
 
 static SDL_GPUSampler* SDLGPU_INTERNAL_FetchSamplerState(
@@ -1918,44 +2240,20 @@ static void SDLGPU_VerifyVertexSampler(
 	SDLGPU_TextureHandle *textureHandle = (SDLGPU_TextureHandle*) texture;
 	SDL_GPUSampler *gpuSampler;
 	MOJOSHADER_sdlShaderData *vertShader, *blah;
-	MOJOSHADER_samplerType samplerType;
-
-	MOJOSHADER_sdlGetBoundShaderData(renderer->mojoshaderContext, &vertShader, &blah);
-
-	renderer->needVertexSamplerBind = 1;
 
 	if (texture == NULL || sampler == NULL)
 	{
-		renderer->vertexTextureSamplerBindings[index].sampler = renderer->dummySampler;
+		SDL_GPUTexture *dummyTexture;
+		MOJOSHADER_sdlGetBoundShaderData(renderer->mojoshaderContext, &vertShader, &blah);
+		dummyTexture = SDLGPU_INTERNAL_GetDummyTextureForShaderSlot(renderer, vertShader, index);
 
-		if (vertShader)
-		{
-			const MOJOSHADER_parseData *pd = MOJOSHADER_sdlGetShaderParseData(vertShader);
-			if (index < pd->sampler_count)
-			{
-				samplerType = MOJOSHADER_sdlGetShaderParseData(vertShader)->samplers[index].type;
-
-				if (samplerType == MOJOSHADER_SAMPLER_2D)
-				{
-					renderer->vertexTextureSamplerBindings[index].texture = renderer->dummyTexture2D;
-				}
-				else if (samplerType == MOJOSHADER_SAMPLER_VOLUME)
-				{
-					renderer->vertexTextureSamplerBindings[index].texture = renderer->dummyTexture3D;
-				}
-				else
-				{
-					renderer->vertexTextureSamplerBindings[index].texture = renderer->dummyTextureCube;
-				}
-			}
-			else
-			{
-				renderer->vertexTextureSamplerBindings[index].texture = renderer->dummyTexture2D;
-			}
-		}
-		else
-		{
-			renderer->vertexTextureSamplerBindings[index].texture = renderer->dummyTexture2D;
+		if (
+			renderer->vertexTextureSamplerBindings[index].texture != dummyTexture ||
+			renderer->vertexTextureSamplerBindings[index].sampler != renderer->dummySampler
+		) {
+			renderer->vertexTextureSamplerBindings[index].texture = dummyTexture;
+			renderer->vertexTextureSamplerBindings[index].sampler = renderer->dummySampler;
+			renderer->needVertexSamplerBind = 1;
 		}
 
 		return;
@@ -1970,6 +2268,7 @@ static void SDLGPU_VerifyVertexSampler(
 	if (textureHandle->texture != renderer->vertexTextureSamplerBindings[index].texture)
 	{
 		renderer->vertexTextureSamplerBindings[index].texture = textureHandle->texture;
+		renderer->needVertexSamplerBind = 1;
 	}
 
 	gpuSampler = SDLGPU_INTERNAL_FetchSamplerState(
@@ -1994,43 +2293,20 @@ static void SDLGPU_VerifySampler(
 	SDLGPU_TextureHandle *textureHandle = (SDLGPU_TextureHandle*) texture;
 	SDL_GPUSampler *gpuSampler;
 	MOJOSHADER_sdlShaderData *blah, *fragShader;
-	MOJOSHADER_samplerType samplerType;
-
-	MOJOSHADER_sdlGetBoundShaderData(renderer->mojoshaderContext, &blah, &fragShader);
-
-	renderer->needFragmentSamplerBind = 1;
 
 	if (texture == NULL || sampler == NULL)
 	{
-		renderer->fragmentTextureSamplerBindings[index].sampler = renderer->dummySampler;
+		SDL_GPUTexture *dummyTexture;
+		MOJOSHADER_sdlGetBoundShaderData(renderer->mojoshaderContext, &blah, &fragShader);
+		dummyTexture = SDLGPU_INTERNAL_GetDummyTextureForShaderSlot(renderer, fragShader, index);
 
-		if (fragShader)
-		{
-			const MOJOSHADER_parseData *pd = MOJOSHADER_sdlGetShaderParseData(fragShader);
-			if (index < pd->sampler_count)
-			{
-				samplerType = pd->samplers[index].type;
-				if (samplerType == MOJOSHADER_SAMPLER_2D)
-				{
-					renderer->fragmentTextureSamplerBindings[index].texture = renderer->dummyTexture2D;
-				}
-				else if (samplerType == MOJOSHADER_SAMPLER_VOLUME)
-				{
-					renderer->fragmentTextureSamplerBindings[index].texture = renderer->dummyTexture3D;
-				}
-				else
-				{
-					renderer->fragmentTextureSamplerBindings[index].texture = renderer->dummyTextureCube;
-				}
-			}
-			else
-			{
-				renderer->fragmentTextureSamplerBindings[index].texture = renderer->dummyTexture2D;
-			}
-		}
-		else
-		{
-			renderer->fragmentTextureSamplerBindings[index].texture = renderer->dummyTexture2D;
+		if (
+			renderer->fragmentTextureSamplerBindings[index].texture != dummyTexture ||
+			renderer->fragmentTextureSamplerBindings[index].sampler != renderer->dummySampler
+		) {
+			renderer->fragmentTextureSamplerBindings[index].texture = dummyTexture;
+			renderer->fragmentTextureSamplerBindings[index].sampler = renderer->dummySampler;
+			renderer->needFragmentSamplerBind = 1;
 		}
 
 		return;
@@ -2045,6 +2321,7 @@ static void SDLGPU_VerifySampler(
 	if (textureHandle->texture != renderer->fragmentTextureSamplerBindings[index].texture)
 	{
 		renderer->fragmentTextureSamplerBindings[index].texture = textureHandle->texture;
+		renderer->needFragmentSamplerBind = 1;
 	}
 
 	gpuSampler = SDLGPU_INTERNAL_FetchSamplerState(
@@ -2128,13 +2405,25 @@ static void SDLGPU_ApplyVertexBufferBindings(
 	}
 
 	/* Don't actually bind buffers yet because pipelines are lazily bound */
+	renderer->numVertexBindings = (uint32_t) numBindings;
+	if (renderer->boundVertexBufferCount != (uint32_t) numBindings)
+	{
+		renderer->needVertexBufferBind = 1;
+	}
 	for (i = 0; i < numBindings; i += 1)
 	{
-		renderer->vertexBufferBindings[i].buffer = ((SDLGPU_BufferHandle*) bindings[i].vertexBuffer)->buffer;
-		renderer->vertexBufferBindings[i].offset = (bindings[i].vertexOffset + baseVertex) * bindings[i].vertexDeclaration.vertexStride;
+		SDL_GPUBuffer *newBuffer = ((SDLGPU_BufferHandle*) bindings[i].vertexBuffer)->buffer;
+		Uint32 newOffset = (Uint32) ((bindings[i].vertexOffset + baseVertex) * bindings[i].vertexDeclaration.vertexStride);
+		renderer->vertexBindings[i].vertexBuffer = bindings[i].vertexBuffer;
+		if (
+			renderer->vertexBufferBindings[i].buffer != newBuffer ||
+			renderer->vertexBufferBindings[i].offset != newOffset
+		) {
+			renderer->vertexBufferBindings[i].buffer = newBuffer;
+			renderer->vertexBufferBindings[i].offset = newOffset;
+			renderer->needVertexBufferBind = 1;
+		}
 	}
-
-	renderer->needVertexBufferBind = 1;
 }
 
 static void SDLGPU_SetViewport(
@@ -2196,19 +2485,21 @@ static void SDLGPU_SetBlendFactor(
 	FNA3D_Color *blendFactor
 ) {
 	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
+	float r = (float) blendFactor->r / 255.0f;
+	float g = (float) blendFactor->g / 255.0f;
+	float b = (float) blendFactor->b / 255.0f;
+	float a = (float) blendFactor->a / 255.0f;
 
 	if (
-		blendFactor->r != renderer->blendConstants[0] ||
-		blendFactor->g != renderer->blendConstants[1] ||
-		blendFactor->b != renderer->blendConstants[2] ||
-		blendFactor->a != renderer->blendConstants[3]
+		r != renderer->blendConstants[0] ||
+		g != renderer->blendConstants[1] ||
+		b != renderer->blendConstants[2] ||
+		a != renderer->blendConstants[3]
 	) {
-		renderer->blendConstants[0] = (float) blendFactor->r / 255.0f;
-		renderer->blendConstants[1] = (float) blendFactor->g / 255.0f;
-		renderer->blendConstants[2] = (float) blendFactor->b / 255.0f;
-		renderer->blendConstants[3] = (float) blendFactor->a / 255.0f;
-
-		renderer->needNewGraphicsPipeline = 1;
+		renderer->blendConstants[0] = r;
+		renderer->blendConstants[1] = g;
+		renderer->blendConstants[2] = b;
+		renderer->blendConstants[3] = a;
 	}
 }
 
@@ -2247,7 +2538,6 @@ static void SDLGPU_SetReferenceStencil(
 	if (renderer->stencilReference != (uint32_t) ref)
 	{
 		renderer->stencilReference = (uint32_t) ref;
-		renderer->needNewGraphicsPipeline = 1;
 	}
 }
 
@@ -2267,8 +2557,18 @@ static void SDLGPU_SetBlendState(
 		blendState->multiSampleMask
 	);
 
-	if (SDL_memcmp(&renderer->fnaBlendState, blendState, sizeof(FNA3D_BlendState)) != 0)
-	{
+	if (
+		renderer->fnaBlendState.colorSourceBlend != blendState->colorSourceBlend ||
+		renderer->fnaBlendState.colorDestinationBlend != blendState->colorDestinationBlend ||
+		renderer->fnaBlendState.colorBlendFunction != blendState->colorBlendFunction ||
+		renderer->fnaBlendState.alphaSourceBlend != blendState->alphaSourceBlend ||
+		renderer->fnaBlendState.alphaDestinationBlend != blendState->alphaDestinationBlend ||
+		renderer->fnaBlendState.alphaBlendFunction != blendState->alphaBlendFunction ||
+		renderer->fnaBlendState.colorWriteEnable != blendState->colorWriteEnable ||
+		renderer->fnaBlendState.colorWriteEnable1 != blendState->colorWriteEnable1 ||
+		renderer->fnaBlendState.colorWriteEnable2 != blendState->colorWriteEnable2 ||
+		renderer->fnaBlendState.colorWriteEnable3 != blendState->colorWriteEnable3
+	) {
 		SDL_memcpy(&renderer->fnaBlendState, blendState, sizeof(FNA3D_BlendState));
 		renderer->needNewGraphicsPipeline = 1;
 	}
@@ -2295,8 +2595,7 @@ static void SDLGPU_SetDepthStencilState(
 		renderer->fnaDepthStencilState.ccwStencilFail != depthStencilState->ccwStencilFail ||
 		renderer->fnaDepthStencilState.ccwStencilDepthBufferFail != depthStencilState->ccwStencilDepthBufferFail ||
 		renderer->fnaDepthStencilState.ccwStencilPass != depthStencilState->ccwStencilPass ||
-		renderer->fnaDepthStencilState.ccwStencilFunction != depthStencilState->ccwStencilFunction ||
-		renderer->fnaDepthStencilState.referenceStencil != depthStencilState->referenceStencil	)
+		renderer->fnaDepthStencilState.ccwStencilFunction != depthStencilState->ccwStencilFunction	)
 	{
 		renderer->needNewGraphicsPipeline = 1;
 
@@ -2378,6 +2677,7 @@ static void SDLGPU_INTERNAL_BindVertexSamplers(
 	SDLGPU_Renderer *renderer
 ) {
 	MOJOSHADER_sdlShaderData *vertShaderData, *blah;
+	uint32_t slotCount;
 
 	MOJOSHADER_sdlGetBoundShaderData(
 		renderer->mojoshaderContext,
@@ -2385,18 +2685,39 @@ static void SDLGPU_INTERNAL_BindVertexSamplers(
 		&blah
 	);
 
+	slotCount = vertShaderData != NULL ?
+		SDL_min((uint32_t) MOJOSHADER_sdlGetSamplerSlots(vertShaderData), (uint32_t) MAX_VERTEXTEXTURE_SAMPLERS) :
+		0;
+	if (slotCount == 0)
+	{
+		return;
+	}
+
+	SDLGPU_INTERNAL_SyncDummySamplerTypes(
+		renderer,
+		vertShaderData,
+		renderer->vertexTextureSamplerBindings,
+		slotCount
+	);
+
 	SDL_BindGPUVertexSamplers(
 		renderer->renderPass,
 		0,
 		renderer->vertexTextureSamplerBindings,
-		MOJOSHADER_sdlGetSamplerSlots(vertShaderData)
+		slotCount
 	);
+
+	if (slotCount > renderer->boundVertexSamplerSlots)
+	{
+		renderer->boundVertexSamplerSlots = slotCount;
+	}
 }
 
 static void SDLGPU_INTERNAL_BindFragmentSamplers(
 	SDLGPU_Renderer *renderer
 ) {
 	MOJOSHADER_sdlShaderData *blah, *fragShaderData;
+	uint32_t slotCount;
 
 	MOJOSHADER_sdlGetBoundShaderData(
 		renderer->mojoshaderContext,
@@ -2404,12 +2725,32 @@ static void SDLGPU_INTERNAL_BindFragmentSamplers(
 		&fragShaderData
 	);
 
+	slotCount = fragShaderData != NULL ?
+		SDL_min((uint32_t) MOJOSHADER_sdlGetSamplerSlots(fragShaderData), (uint32_t) MAX_TEXTURE_SAMPLERS) :
+		0;
+	if (slotCount == 0)
+	{
+		return;
+	}
+
+	SDLGPU_INTERNAL_SyncDummySamplerTypes(
+		renderer,
+		fragShaderData,
+		renderer->fragmentTextureSamplerBindings,
+		slotCount
+	);
+
 	SDL_BindGPUFragmentSamplers(
 		renderer->renderPass,
 		0,
 		renderer->fragmentTextureSamplerBindings,
-		MOJOSHADER_sdlGetSamplerSlots(fragShaderData)
+		slotCount
 	);
+
+	if (slotCount > renderer->boundFragmentSamplerSlots)
+	{
+		renderer->boundFragmentSamplerSlots = slotCount;
+	}
 }
 
 /* Actually bind all deferred state before drawing! */
@@ -2419,6 +2760,20 @@ static void SDLGPU_INTERNAL_BindDeferredState(
 	SDL_GPUBuffer *indexBuffer, /* can be NULL */
 	SDL_GPUIndexElementSize indexElementSize
 ) {
+	if (SDL_GetAtomicInt(&renderer->pendingTextureCycleRebind))
+	{
+		SDL_SetAtomicInt(&renderer->pendingTextureCycleRebind, 0);
+		renderer->needVertexSamplerBind = 1;
+		renderer->needFragmentSamplerBind = 1;
+	}
+
+	if (SDL_GetAtomicInt(&renderer->pendingBufferCycleRebind))
+	{
+		SDL_SetAtomicInt(&renderer->pendingBufferCycleRebind, 0);
+		renderer->needVertexBufferBind = 1;
+		renderer->indexBufferBinding.buffer = NULL;
+	}
+
 	if (primitiveType != renderer->fnaPrimitiveType)
 	{
 		renderer->fnaPrimitiveType = primitiveType;
@@ -2447,24 +2802,25 @@ static void SDLGPU_INTERNAL_BindDeferredState(
 		renderer->currentStencilReference = renderer->stencilReference;
 	}
 
-	if (renderer->needVertexSamplerBind || renderer->needFragmentSamplerBind)
+	if (renderer->needVertexSamplerBind)
 	{
-		if (renderer->needVertexSamplerBind)
-		{
-			SDLGPU_INTERNAL_BindVertexSamplers(renderer);
-		}
+		SDLGPU_INTERNAL_BindVertexSamplers(renderer);
+		renderer->needVertexSamplerBind = 0;
+	}
 
-		if (renderer->needFragmentSamplerBind)
-		{
-			SDLGPU_INTERNAL_BindFragmentSamplers(renderer);
-		}
+	if (renderer->needFragmentSamplerBind)
+	{
+		SDLGPU_INTERNAL_BindFragmentSamplers(renderer);
+		renderer->needFragmentSamplerBind = 0;
 	}
 
 	if (
 		indexBuffer != NULL &&
-		renderer->indexBufferBinding.buffer != indexBuffer
+		(renderer->indexBufferBinding.buffer != indexBuffer ||
+		 renderer->indexElementSize != indexElementSize)
 	) {
 		renderer->indexBufferBinding.buffer = indexBuffer;
+		renderer->indexElementSize = indexElementSize;
 
 		SDL_BindGPUIndexBuffer(
 			renderer->renderPass,
@@ -2475,12 +2831,31 @@ static void SDLGPU_INTERNAL_BindDeferredState(
 
 	if (renderer->needVertexBufferBind)
 	{
-		SDL_BindGPUVertexBuffers(
-			renderer->renderPass,
-			0,
-			renderer->vertexBufferBindings,
-			renderer->numVertexBindings
-		);
+		if (renderer->numVertexBindings > 0)
+		{
+			SDL_BindGPUVertexBuffers(
+				renderer->renderPass,
+				0,
+				renderer->vertexBufferBindings,
+				renderer->numVertexBindings
+			);
+		}
+		renderer->boundVertexBufferCount = renderer->numVertexBindings;
+		renderer->needVertexBufferBind = 0;
+	}
+}
+
+static inline void SDLGPU_INTERNAL_MarkBoundVertexBuffersUsed(
+	SDLGPU_Renderer *renderer
+) {
+	uint32_t i;
+	for (i = 0; i < renderer->numVertexBindings; i += 1)
+	{
+		SDLGPU_BufferHandle *vb = (SDLGPU_BufferHandle*) renderer->vertexBindings[i].vertexBuffer;
+		if (vb != NULL)
+		{
+			vb->lastDrawGeneration = renderer->renderSubmitGeneration;
+		}
 	}
 }
 
@@ -2497,6 +2872,7 @@ static void SDLGPU_DrawInstancedPrimitives(
 	FNA3D_IndexElementSize indexElementSize
 ) {
 	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
+	SDLGPU_BufferHandle *indexHandle = (SDLGPU_BufferHandle*) indices;
 
 	/* Note that minVertexIndex/numVertices are NOT used! */
 
@@ -2508,9 +2884,12 @@ static void SDLGPU_DrawInstancedPrimitives(
 	SDLGPU_INTERNAL_BindDeferredState(
 		renderer,
 		primitiveType,
-		((SDLGPU_BufferHandle*) indices)->buffer,
+		indexHandle->buffer,
 		XNAToSDL_IndexElementSize[indexElementSize]
 	);
+
+	SDLGPU_INTERNAL_MarkBoundVertexBuffersUsed(renderer);
+	indexHandle->lastDrawGeneration = renderer->renderSubmitGeneration;
 
 	SDL_DrawGPUIndexedPrimitives(
 		renderer->renderPass,
@@ -2562,6 +2941,8 @@ static void SDLGPU_DrawPrimitives(
 		SDL_GPU_INDEXELEMENTSIZE_16BIT
 	);
 
+	SDLGPU_INTERNAL_MarkBoundVertexBuffersUsed(renderer);
+
 	SDL_DrawGPUPrimitives(
 		renderer->renderPass,
 		PrimitiveVerts(primitiveType, primitiveCount),
@@ -2587,6 +2968,24 @@ static void SDLGPU_INTERNAL_FreeTextureHandle(
 				renderer->boundRenderTargets[i] = NULL;
 				break;
 			}
+		}
+	}
+	for (i = 0; i < MAX_VERTEXTEXTURE_SAMPLERS; i += 1)
+	{
+		if (renderer->vertexTextureSamplerBindings[i].texture == handle->texture)
+		{
+			renderer->vertexTextureSamplerBindings[i].texture = renderer->dummyTexture2D;
+			renderer->vertexTextureSamplerBindings[i].sampler = renderer->dummySampler;
+			renderer->needVertexSamplerBind = 1;
+		}
+	}
+	for (i = 0; i < MAX_TEXTURE_SAMPLERS; i += 1)
+	{
+		if (renderer->fragmentTextureSamplerBindings[i].texture == handle->texture)
+		{
+			renderer->fragmentTextureSamplerBindings[i].texture = renderer->dummyTexture2D;
+			renderer->fragmentTextureSamplerBindings[i].sampler = renderer->dummySampler;
+			renderer->needFragmentSamplerBind = 1;
 		}
 	}
 	SDL_ReleaseGPUTexture(
@@ -3119,6 +3518,11 @@ static void SDLGPU_INTERNAL_SetTextureData(
 		cycleTexture
 	);
 
+	if (cycleTexture)
+	{
+		SDL_SetAtomicInt(&renderer->pendingTextureCycleRebind, 1);
+	}
+
 	if (usingTemporaryTransferBuffer)
 	{
 		SDL_ReleaseGPUTransferBuffer(renderer->device, transferBuffer);
@@ -3335,6 +3739,7 @@ static FNA3D_Buffer* SDLGPU_GenVertexBuffer(
 		&createInfo
 	);
 	bufferHandle->size = sizeInBytes;
+	bufferHandle->lastDrawGeneration = 0;
 
 	return (FNA3D_Buffer*) bufferHandle;
 }
@@ -3358,6 +3763,7 @@ static FNA3D_Buffer* SDLGPU_GenIndexBuffer(
 		&createInfo
 	);
 	bufferHandle->size = (uint32_t) sizeInBytes;
+	bufferHandle->lastDrawGeneration = 0;
 
 	return (FNA3D_Buffer*) bufferHandle;
 }
@@ -3368,6 +3774,21 @@ static void SDLGPU_AddDisposeVertexBuffer(
 ) {
 	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
 	SDLGPU_BufferHandle *bufferHandle = (SDLGPU_BufferHandle*) buffer;
+	uint32_t i;
+
+	for (i = 0; i < MAX_BOUND_VERTEX_BUFFERS; i += 1)
+	{
+		if (renderer->vertexBufferBindings[i].buffer == bufferHandle->buffer)
+		{
+			renderer->vertexBufferBindings[i].buffer = NULL;
+			renderer->vertexBufferBindings[i].offset = 0;
+			renderer->needVertexBufferBind = 1;
+		}
+		if (renderer->vertexBindings[i].vertexBuffer == buffer)
+		{
+			renderer->vertexBindings[i].vertexBuffer = NULL;
+		}
+	}
 
 	SDL_ReleaseGPUBuffer(
 		renderer->device,
@@ -3383,6 +3804,11 @@ static void SDLGPU_AddDisposeIndexBuffer(
 ) {
 	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
 	SDLGPU_BufferHandle *bufferHandle = (SDLGPU_BufferHandle*) buffer;
+
+	if (renderer->indexBufferBinding.buffer == bufferHandle->buffer)
+	{
+		renderer->indexBufferBinding.buffer = NULL;
+	}
 
 	SDL_ReleaseGPUBuffer(
 		renderer->device,
@@ -3400,6 +3826,11 @@ static void SDLGPU_INTERNAL_SetBufferData(
 	uint32_t dataLength,
 	bool cycle
 ) {
+	if (dataLength == 0)
+	{
+		return;
+	}
+
 	SDL_LockMutex(renderer->copyPassMutex);
 
 	SDL_GPUTransferBufferCreateInfo transferBufferCreateInfo;
@@ -3463,6 +3894,11 @@ static void SDLGPU_INTERNAL_SetBufferData(
 		cycle
 	);
 
+	if (cycle)
+	{
+		SDL_SetAtomicInt(&renderer->pendingBufferCycleRebind, 1);
+	}
+
 	if (usingTemporaryTransferBuffer)
 	{
 		SDL_ReleaseGPUTransferBuffer(renderer->device, transferBuffer);
@@ -3485,31 +3921,48 @@ static void SDLGPU_SetVertexBufferData(
 	int32_t vertexStride,
 	FNA3D_SetDataOptions options
 ) {
+	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
 	SDLGPU_BufferHandle *bufferHandle = (SDLGPU_BufferHandle*) buffer;
-
 	bool cycle;
-	uint32_t dataLen = (uint32_t) elementCount * (uint32_t) vertexStride;
+	uint32_t dataLen;
+
+	if (elementCount <= 0 || vertexStride <= 0)
+	{
+		return;
+	}
+
+	dataLen = (uint32_t) elementCount * (uint32_t) vertexStride;
 
 	if (options == FNA3D_SETDATAOPTIONS_DISCARD)
 	{
 		cycle = true;
 	}
-	else if (options == FNA3D_SETDATAOPTIONS_NONE && dataLen == bufferHandle->size)
-	{
+	else if (
+		options == FNA3D_SETDATAOPTIONS_NONE &&
+		offsetInBytes == 0 &&
+		dataLen == bufferHandle->size
+	) {
 		/* full buffer update can cycle for efficiency */
 		cycle = true;
 	}
 	else
 	{
+		/* Upload runs before render; flush if an in-place NONE update targets a buffer already drawn this submit. */
+		if (
+			options == FNA3D_SETDATAOPTIONS_NONE &&
+			bufferHandle->lastDrawGeneration == renderer->renderSubmitGeneration
+		) {
+			SDLGPU_INTERNAL_FlushCommands(renderer);
+		}
 		cycle = false;
 	}
 
 	SDLGPU_INTERNAL_SetBufferData(
-		(SDLGPU_Renderer*) driverData,
+		renderer,
 		bufferHandle->buffer,
 		(uint32_t) offsetInBytes,
 		data,
-		elementCount * vertexStride,
+		dataLen,
 		cycle
 	);
 }
@@ -3522,29 +3975,44 @@ static void SDLGPU_SetIndexBufferData(
 	int32_t dataLength,
 	FNA3D_SetDataOptions options
 ) {
+	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
 	SDLGPU_BufferHandle *bufferHandle = (SDLGPU_BufferHandle*) buffer;
-
 	bool cycle;
+
+	if (dataLength <= 0)
+	{
+		return;
+	}
+
 	if (options == FNA3D_SETDATAOPTIONS_DISCARD)
 	{
 		cycle = true;
 	}
-	else if (options == FNA3D_SETDATAOPTIONS_NONE && dataLength == bufferHandle->size)
-	{
+	else if (
+		options == FNA3D_SETDATAOPTIONS_NONE &&
+		offsetInBytes == 0 &&
+		(uint32_t) dataLength == bufferHandle->size
+	) {
 		/* full buffer update can cycle for efficiency */
 		cycle = true;
 	}
 	else
 	{
+		if (
+			options == FNA3D_SETDATAOPTIONS_NONE &&
+			bufferHandle->lastDrawGeneration == renderer->renderSubmitGeneration
+		) {
+			SDLGPU_INTERNAL_FlushCommands(renderer);
+		}
 		cycle = false;
 	}
 
 	SDLGPU_INTERNAL_SetBufferData(
-		(SDLGPU_Renderer*) driverData,
+		renderer,
 		bufferHandle->buffer,
 		(uint32_t) offsetInBytes,
 		data,
-		dataLength,
+		(uint32_t) dataLength,
 		cycle
 	);
 }
@@ -3965,9 +4433,7 @@ static void SDLGPU_ApplyEffect(
 	const MOJOSHADER_effectTechnique *technique = gpuEffect->effect->current_technique;
 	uint32_t numPasses;
 
-	renderer->needFragmentSamplerBind = 1;
-	renderer->needVertexSamplerBind = 1;
-	renderer->needNewGraphicsPipeline = 1;
+	renderer->needUniformUpdate = 1;
 
 	if (effectData == renderer->currentEffect)
 	{
@@ -4013,9 +4479,11 @@ static void SDLGPU_BeginPassRestore(
 	FNA3D_Effect *effect,
 	MOJOSHADER_effectStateChanges *stateChanges
 ) {
+	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
 	MOJOSHADER_effect *effectData = ((SDLGPU_Effect*) effect)->effect;
 	uint32_t whatever;
 
+	renderer->needUniformUpdate = 1;
 	MOJOSHADER_effectBegin(
 			effectData,
 			&whatever,
@@ -4029,7 +4497,10 @@ static void SDLGPU_EndPassRestore(
 	FNA3D_Renderer *driverData,
 	FNA3D_Effect *effect
 ) {
+	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
 	MOJOSHADER_effect *effectData = ((SDLGPU_Effect*) effect)->effect;
+
+	renderer->needUniformUpdate = 1;
 	MOJOSHADER_effectEndPass(effectData);
 	MOJOSHADER_effectEnd(effectData);
 }
@@ -4271,6 +4742,10 @@ static void SDLGPU_DestroyDevice(FNA3D_Device *device)
 		renderer->dummySampler
 	);
 
+	SDL_free(renderer->uniformStagingBuffer);
+	SDL_free(renderer->lastVertexUniformData);
+	SDL_free(renderer->lastFragmentUniformData);
+
 	MOJOSHADER_sdlDestroyContext(renderer->mojoshaderContext);
 
 #if SDL_PLATFORM_GDK
@@ -4459,6 +4934,10 @@ static FNA3D_Device* SDLGPU_CreateDevice(
 	 */
 
 	renderer->multisampleMask = 0xFFFFFFFF;
+	renderer->currentBlendConstants.r = 1.0f;
+	renderer->currentBlendConstants.g = 1.0f;
+	renderer->currentBlendConstants.b = 1.0f;
+	renderer->currentBlendConstants.a = 1.0f;
 
 	for (i = 0; i < MAX_BOUND_VERTEX_BUFFERS; i += 1)
 	{
