@@ -324,6 +324,12 @@ typedef struct SDLGPU_TextureHandle /* Cast from FNA3D_Texture* */
 	SDL_GPUTexture *texture;
 	SDL_GPUTextureCreateInfo createInfo;
 	uint8_t boundAsRenderTarget;
+	uint8_t hasValidDepthContents;
+	uint8_t hasValidStencilContents;
+	uint8_t pendingDepthClear;
+	uint8_t pendingStencilClear;
+	float pendingClearDepth;
+	Uint8 pendingClearStencil;
 #ifdef SDL_PLATFORM_ANDROID
 	SDL_AtomicInt hasBeenSampled;
 #endif
@@ -527,17 +533,14 @@ typedef struct SDLGPU_Renderer
 
 	SDL_GPURenderPass *renderPass;
 	uint8_t needNewRenderPass;
+	uint8_t activePassHasDepthStencil;
 
 	SDL_GPUCopyPass *copyPass;
 	SDL_Mutex *copyPassMutex;
 
 	uint8_t shouldClearColorOnBeginPass;
-	uint8_t shouldClearDepthOnBeginPass;
-	uint8_t shouldClearStencilOnBeginPass;
 
 	SDL_FColor clearColorValue;
-	float clearDepthValue;
-	Uint8 clearStencilValue;
 
 	/* Defer render pass settings */
 	SDLGPU_TextureHandle *nextRenderPassColorAttachments[MAX_RENDERTARGET_BINDINGS];
@@ -756,8 +759,24 @@ static void SDLGPU_INTERNAL_BindRenderTarget(
 	textureHandle->boundAsRenderTarget = 1;
 }
 
+static inline bool SDLGPU_INTERNAL_FormatHasStencil(
+	SDL_GPUTextureFormat format
+) {
+	return (
+		format == SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT ||
+		format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT
+	);
+}
+
+static inline bool SDLGPU_INTERNAL_DepthStencilStateActive(
+	const FNA3D_DepthStencilState *state
+) {
+	return state->depthBufferEnable != 0 || state->stencilEnable != 0;
+}
+
 static void SDLGPU_INTERNAL_BeginRenderPass(
-	SDLGPU_Renderer* renderer
+	SDLGPU_Renderer* renderer,
+	bool attachDepthStencil
 );
 
 static bool SDLGPU_INTERNAL_CanCycleRenderTarget(SDLGPU_TextureHandle *target)
@@ -776,16 +795,12 @@ static bool SDLGPU_INTERNAL_CanCycleRenderTarget(SDLGPU_TextureHandle *target)
 static void SDLGPU_INTERNAL_EndRenderPass(
 	SDLGPU_Renderer *renderer
 ) {
-	/* Only pending clears need a pass without draws. A target switch or the
-	 * reset after submission can also set needNewRenderPass on its own.
+	/* Only pending color clears need a pass without draws; depth/stencil clears
+	 * remain deferred on the depth/stencil texture handle until depth/stencil is used.
 	 */
-	if (renderer->needNewRenderPass && (
-		renderer->shouldClearColorOnBeginPass ||
-		renderer->shouldClearDepthOnBeginPass ||
-		renderer->shouldClearStencilOnBeginPass
-	))
+	if (renderer->needNewRenderPass && renderer->shouldClearColorOnBeginPass)
 	{
-		SDLGPU_INTERNAL_BeginRenderPass(renderer);
+		SDLGPU_INTERNAL_BeginRenderPass(renderer, false);
 	}
 
 	if (renderer->renderPass != NULL)
@@ -798,6 +813,7 @@ static void SDLGPU_INTERNAL_EndRenderPass(
 	}
 
 	renderer->needNewRenderPass = 1;
+	renderer->activePassHasDepthStencil = 0;
 	renderer->currentGraphicsPipeline = NULL;
 	renderer->needNewGraphicsPipeline = 1;
 	renderer->boundVertexBufferCount = 0;
@@ -854,10 +870,13 @@ static void SDLGPU_INTERNAL_UpdateViewport(SDLGPU_Renderer *renderer)
 }
 
 static void SDLGPU_INTERNAL_BeginRenderPass(
-	SDLGPU_Renderer *renderer
+	SDLGPU_Renderer *renderer,
+	bool attachDepthStencil
 ) {
 	SDL_GPUColorTargetInfo colorAttachmentInfos[MAX_RENDERTARGET_BINDINGS];
 	SDL_GPUDepthStencilTargetInfo depthStencilAttachmentInfo;
+	SDLGPU_TextureHandle *ds = renderer->nextRenderPassDepthStencilAttachment;
+	bool useDepthStencil = attachDepthStencil && ds != NULL;
 	uint32_t i;
 
 	if (!renderer->needNewRenderPass)
@@ -926,60 +945,80 @@ static void SDLGPU_INTERNAL_BeginRenderPass(
 		SDLGPU_INTERNAL_BindRenderTarget(renderer, renderer->nextRenderPassColorAttachments[i]);
 	}
 
-	if (renderer->nextRenderPassDepthStencilAttachment != NULL)
+	if (useDepthStencil)
 	{
+		bool hasStencil = SDLGPU_INTERNAL_FormatHasStencil(ds->createInfo.format);
 		SDL_zero(depthStencilAttachmentInfo);
-		depthStencilAttachmentInfo.texture = renderer->nextRenderPassDepthStencilAttachment->texture;
+		depthStencilAttachmentInfo.texture = ds->texture;
 
-		if (renderer->shouldClearDepthOnBeginPass)
+		if (ds->pendingDepthClear)
 		{
 			depthStencilAttachmentInfo.load_op = SDL_GPU_LOADOP_CLEAR;
 		}
-		else
+		else if (ds->hasValidDepthContents)
 		{
-			/* FIXME: is there a way to safely get rid of this load op? */
 			depthStencilAttachmentInfo.load_op = SDL_GPU_LOADOP_LOAD;
 		}
+		else
+		{
+			depthStencilAttachmentInfo.load_op = SDL_GPU_LOADOP_DONT_CARE;
+		}
 
-		if (renderer->shouldClearStencilOnBeginPass)
+		if (!hasStencil)
+		{
+			depthStencilAttachmentInfo.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+		}
+		else if (ds->pendingStencilClear)
 		{
 			depthStencilAttachmentInfo.stencil_load_op = SDL_GPU_LOADOP_CLEAR;
 		}
-		else
+		else if (ds->hasValidStencilContents)
 		{
-			/* FIXME: is there a way to safely get rid of this load op? */
 			depthStencilAttachmentInfo.stencil_load_op = SDL_GPU_LOADOP_LOAD;
 		}
+		else
+		{
+			depthStencilAttachmentInfo.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+		}
 
-		/* We always have to store just in case changing render state breaks the render pass. */
-		/* FIXME: perhaps there is a way around this? */
 		depthStencilAttachmentInfo.store_op = SDL_GPU_STOREOP_STORE;
-		depthStencilAttachmentInfo.stencil_store_op = SDL_GPU_STOREOP_STORE;
+		depthStencilAttachmentInfo.stencil_store_op = hasStencil ?
+			SDL_GPU_STOREOP_STORE :
+			SDL_GPU_STOREOP_DONT_CARE;
 
 		depthStencilAttachmentInfo.cycle =
 			depthStencilAttachmentInfo.load_op != SDL_GPU_LOADOP_LOAD &&
 			depthStencilAttachmentInfo.stencil_load_op != SDL_GPU_LOADOP_LOAD &&
-			SDLGPU_INTERNAL_CanCycleRenderTarget(renderer->nextRenderPassDepthStencilAttachment);
+			SDLGPU_INTERNAL_CanCycleRenderTarget(ds);
 
-		/* FIXME: Do we want to default to 0 when the render pass load op isn't clear? */
-		depthStencilAttachmentInfo.clear_depth = renderer->clearDepthValue;
-		depthStencilAttachmentInfo.clear_stencil = renderer->clearStencilValue;
+		depthStencilAttachmentInfo.clear_depth = ds->pendingClearDepth;
+		depthStencilAttachmentInfo.clear_stencil = ds->pendingClearStencil;
 
-		SDLGPU_INTERNAL_BindRenderTarget(renderer, renderer->nextRenderPassDepthStencilAttachment);
+		SDLGPU_INTERNAL_BindRenderTarget(renderer, ds);
 	}
 
 	renderer->renderPass = SDL_BeginGPURenderPass(
 		renderer->renderCommandBuffer,
 		colorAttachmentInfos,
 		renderer->nextRenderPassColorAttachmentCount,
-		renderer->nextRenderPassDepthStencilAttachment != NULL ? &depthStencilAttachmentInfo : NULL
+		useDepthStencil ? &depthStencilAttachmentInfo : NULL
 	);
+
+	renderer->activePassHasDepthStencil = useDepthStencil ? 1 : 0;
+	if (useDepthStencil)
+	{
+		ds->pendingDepthClear = 0;
+		ds->pendingStencilClear = 0;
+		ds->hasValidDepthContents = 1;
+		if (SDLGPU_INTERNAL_FormatHasStencil(ds->createInfo.format))
+		{
+			ds->hasValidStencilContents = 1;
+		}
+	}
 
 	SDLGPU_INTERNAL_UpdateViewport(renderer);
 
 	renderer->shouldClearColorOnBeginPass = 0;
-	renderer->shouldClearDepthOnBeginPass = 0;
-	renderer->shouldClearStencilOnBeginPass = 0;
 
 	renderer->needNewGraphicsPipeline = 1;
 }
@@ -1005,6 +1044,7 @@ static void SDLGPU_INTERNAL_ResetRenderCommandBufferState(
 
 	/* Reset state */
 	renderer->needNewRenderPass = 1;
+	renderer->activePassHasDepthStencil = 0;
 	renderer->currentGraphicsPipeline = NULL;
 	renderer->needNewGraphicsPipeline = 1;
 	renderer->needUniformUpdate = 1;
@@ -1307,21 +1347,31 @@ static void SDLGPU_INTERNAL_PrepareRenderPassClear(
 	uint8_t clearDepth,
 	uint8_t clearStencil
 ) {
+	SDLGPU_TextureHandle *ds = renderer->nextRenderPassDepthStencilAttachment;
+
+	if (ds == NULL)
+	{
+		clearDepth = 0;
+		clearStencil = 0;
+	}
+	else if (clearStencil && !SDLGPU_INTERNAL_FormatHasStencil(ds->createInfo.format))
+	{
+		clearStencil = 0;
+	}
+
 	if (!clearColor && !clearDepth && !clearStencil)
 	{
 		return;
 	}
 
-	renderer->shouldClearColorOnBeginPass |= clearColor;
-	renderer->shouldClearDepthOnBeginPass |= clearDepth;
-	renderer->shouldClearStencilOnBeginPass |= clearStencil;
-
 	if (clearColor)
 	{
+		renderer->shouldClearColorOnBeginPass = 1;
 		renderer->clearColorValue.r = color->x;
 		renderer->clearColorValue.g = color->y;
 		renderer->clearColorValue.b = color->z;
 		renderer->clearColorValue.a = color->w;
+		renderer->needNewRenderPass = 1;
 	}
 
 	if (clearDepth)
@@ -1335,15 +1385,25 @@ static void SDLGPU_INTERNAL_PrepareRenderPassClear(
 			depth = 1.0f;
 		}
 
-		renderer->clearDepthValue = depth;
+		ds->pendingDepthClear = 1;
+		ds->pendingClearDepth = depth;
+		ds->hasValidDepthContents = 1;
+		if (renderer->renderPass != NULL && renderer->activePassHasDepthStencil)
+		{
+			renderer->needNewRenderPass = 1;
+		}
 	}
 
 	if (clearStencil)
 	{
-		renderer->clearStencilValue = stencil;
+		ds->pendingStencilClear = 1;
+		ds->pendingClearStencil = (Uint8) stencil;
+		ds->hasValidStencilContents = 1;
+		if (renderer->renderPass != NULL && renderer->activePassHasDepthStencil)
+		{
+			renderer->needNewRenderPass = 1;
+		}
 	}
-
-	renderer->needNewRenderPass = 1;
 }
 
 static void SDLGPU_Clear(
@@ -1378,48 +1438,46 @@ static void SDLGPU_SetRenderTargets(
 	uint8_t preserveTargetContents /* ignored */
 ) {
 	SDLGPU_Renderer *renderer = (SDLGPU_Renderer*) driverData;
+	SDLGPU_TextureHandle *newColorAttachments[MAX_RENDERTARGET_BINDINGS];
+	SDLGPU_TextureHandle *newColorResolves[MAX_RENDERTARGET_BINDINGS];
+	SDL_GPUCubeMapFace newCubeFaces[MAX_RENDERTARGET_BINDINGS];
+	SDLGPU_TextureHandle *newDepthStencil = NULL;
+	uint32_t newColorCount;
+	SDL_GPUSampleCount newMultisampleCount = SDL_GPU_SAMPLECOUNT_1;
+	uint8_t newRenderTargetInUse;
+	bool sameTargets = true;
 	int32_t i;
-
-	if (
-		renderer->shouldClearColorOnBeginPass ||
-		renderer->shouldClearDepthOnBeginPass ||
-		renderer->shouldClearStencilOnBeginPass
-	) {
-		SDLGPU_INTERNAL_BeginRenderPass(renderer);
-	}
 
 	for (i = 0; i < MAX_RENDERTARGET_BINDINGS; i += 1)
 	{
-		renderer->nextRenderPassColorAttachments[i] = NULL;
-		renderer->nextRenderPassColorResolves[i] = NULL;
+		newColorAttachments[i] = NULL;
+		newColorResolves[i] = NULL;
+		newCubeFaces[i] = 0;
 	}
-	renderer->nextRenderPassDepthStencilAttachment = NULL;
 
 	if (numRenderTargets <= 0)
 	{
 		if (renderer->fauxBackbufferColorRenderbuffer != NULL)
 		{
-			renderer->nextRenderPassColorAttachments[0] = renderer->fauxBackbufferColorRenderbuffer;
-			renderer->nextRenderPassColorResolves[0] = renderer->fauxBackbufferColorTexture;
-			renderer->nextRenderPassMultisampleCount = renderer->fauxBackbufferColorRenderbuffer->createInfo.sample_count;
+			newColorAttachments[0] = renderer->fauxBackbufferColorRenderbuffer;
+			newColorResolves[0] = renderer->fauxBackbufferColorTexture;
+			newMultisampleCount = renderer->fauxBackbufferColorRenderbuffer->createInfo.sample_count;
 		}
 		else
 		{
-			renderer->nextRenderPassColorAttachments[0] = renderer->fauxBackbufferColorTexture;
-			renderer->nextRenderPassMultisampleCount = SDL_GPU_SAMPLECOUNT_1;
+			newColorAttachments[0] = renderer->fauxBackbufferColorTexture;
+			newMultisampleCount = SDL_GPU_SAMPLECOUNT_1;
 		}
-		renderer->nextRenderPassColorAttachmentCubeFace[0] = 0;
-		renderer->nextRenderPassColorAttachmentCount = 1;
-
-		renderer->nextRenderPassDepthStencilAttachment = renderer->fauxBackbufferDepthStencil;
-
-		renderer->renderTargetInUse = 0;
+		newCubeFaces[0] = 0;
+		newColorCount = 1;
+		newDepthStencil = renderer->fauxBackbufferDepthStencil;
+		newRenderTargetInUse = 0;
 	}
 	else
 	{
 		for (i = 0; i < numRenderTargets; i += 1)
 		{
-			renderer->nextRenderPassColorAttachmentCubeFace[i] = (
+			newCubeFaces[i] = (
 				renderTargets[i].type == FNA3D_RENDERTARGET_TYPE_CUBE ?
 					(SDL_GPUCubeMapFace) renderTargets[i].cube.face :
 					0
@@ -1427,25 +1485,69 @@ static void SDLGPU_SetRenderTargets(
 
 			if (renderTargets[i].colorBuffer != NULL)
 			{
-				renderer->nextRenderPassColorAttachments[i] = ((SDLGPU_Renderbuffer*) renderTargets[i].colorBuffer)->textureHandle;
-				renderer->nextRenderPassMultisampleCount = ((SDLGPU_Renderbuffer*) renderTargets[i].colorBuffer)->sampleCount;
-				renderer->nextRenderPassColorResolves[i] = (SDLGPU_TextureHandle*) renderTargets[i].texture;
+				newColorAttachments[i] = ((SDLGPU_Renderbuffer*) renderTargets[i].colorBuffer)->textureHandle;
+				newMultisampleCount = ((SDLGPU_Renderbuffer*) renderTargets[i].colorBuffer)->sampleCount;
+				newColorResolves[i] = (SDLGPU_TextureHandle*) renderTargets[i].texture;
 			}
 			else
 			{
-				renderer->nextRenderPassColorAttachments[i] = (SDLGPU_TextureHandle*) renderTargets[i].texture;
-				renderer->nextRenderPassMultisampleCount = SDL_GPU_SAMPLECOUNT_1;
+				newColorAttachments[i] = (SDLGPU_TextureHandle*) renderTargets[i].texture;
+				newMultisampleCount = SDL_GPU_SAMPLECOUNT_1;
 			}
 		}
 
-		renderer->nextRenderPassColorAttachmentCount = numRenderTargets;
-		renderer->renderTargetInUse = 1;
+		newColorCount = (uint32_t) numRenderTargets;
+		newRenderTargetInUse = 1;
 	}
 
 	if (depthStencilBuffer != NULL)
 	{
-		renderer->nextRenderPassDepthStencilAttachment = ((SDLGPU_Renderbuffer*) depthStencilBuffer)->textureHandle;
+		newDepthStencil = ((SDLGPU_Renderbuffer*) depthStencilBuffer)->textureHandle;
 	}
+
+	if (
+		renderer->nextRenderPassColorAttachmentCount != newColorCount ||
+		renderer->nextRenderPassMultisampleCount != newMultisampleCount ||
+		renderer->nextRenderPassDepthStencilAttachment != newDepthStencil ||
+		renderer->renderTargetInUse != newRenderTargetInUse
+	) {
+		sameTargets = false;
+	}
+	else
+	{
+		for (i = 0; i < (int32_t) newColorCount; i += 1)
+		{
+			if (
+				renderer->nextRenderPassColorAttachments[i] != newColorAttachments[i] ||
+				renderer->nextRenderPassColorResolves[i] != newColorResolves[i] ||
+				renderer->nextRenderPassColorAttachmentCubeFace[i] != newCubeFaces[i]
+			) {
+				sameTargets = false;
+				break;
+			}
+		}
+	}
+
+	if (sameTargets)
+	{
+		return;
+	}
+
+	if (renderer->shouldClearColorOnBeginPass)
+	{
+		SDLGPU_INTERNAL_BeginRenderPass(renderer, false);
+	}
+
+	for (i = 0; i < MAX_RENDERTARGET_BINDINGS; i += 1)
+	{
+		renderer->nextRenderPassColorAttachments[i] = newColorAttachments[i];
+		renderer->nextRenderPassColorResolves[i] = newColorResolves[i];
+		renderer->nextRenderPassColorAttachmentCubeFace[i] = newCubeFaces[i];
+	}
+	renderer->nextRenderPassColorAttachmentCount = newColorCount;
+	renderer->nextRenderPassMultisampleCount = newMultisampleCount;
+	renderer->nextRenderPassDepthStencilAttachment = newDepthStencil;
+	renderer->renderTargetInUse = newRenderTargetInUse;
 
 	renderer->needNewRenderPass = 1;
 }
@@ -1636,7 +1738,7 @@ static SDL_GPUGraphicsPipeline* SDLGPU_INTERNAL_FetchGraphicsPipeline(
 	}
 
 	hash.depthStencilFormat = SDL_GPU_TEXTUREFORMAT_D16_UNORM;
-	hash.hasDepthStencilAttachment = renderer->nextRenderPassDepthStencilAttachment != NULL;
+	hash.hasDepthStencilAttachment = renderer->activePassHasDepthStencil;
 
 	if (hash.hasDepthStencilAttachment)
 	{
@@ -2780,7 +2882,16 @@ static void SDLGPU_INTERNAL_BindDeferredState(
 		renderer->needNewGraphicsPipeline = 1;
 	}
 
-	SDLGPU_INTERNAL_BeginRenderPass(renderer);
+	{
+		bool drawNeedsDepthStencil =
+			renderer->nextRenderPassDepthStencilAttachment != NULL &&
+			SDLGPU_INTERNAL_DepthStencilStateActive(&renderer->fnaDepthStencilState);
+		if (drawNeedsDepthStencil && !renderer->activePassHasDepthStencil)
+		{
+			renderer->needNewRenderPass = 1;
+		}
+		SDLGPU_INTERNAL_BeginRenderPass(renderer, drawNeedsDepthStencil);
+	}
 
 	SDLGPU_INTERNAL_BindGraphicsPipeline(renderer);
 
@@ -2988,6 +3099,22 @@ static void SDLGPU_INTERNAL_FreeTextureHandle(
 			renderer->needFragmentSamplerBind = 1;
 		}
 	}
+	if (renderer->nextRenderPassDepthStencilAttachment == handle)
+	{
+		renderer->nextRenderPassDepthStencilAttachment = NULL;
+		renderer->needNewRenderPass = 1;
+	}
+	for (i = 0; i < MAX_RENDERTARGET_BINDINGS; i += 1)
+	{
+		if (
+			renderer->nextRenderPassColorAttachments[i] == handle ||
+			renderer->nextRenderPassColorResolves[i] == handle
+		) {
+			renderer->nextRenderPassColorAttachments[i] = NULL;
+			renderer->nextRenderPassColorResolves[i] = NULL;
+			renderer->needNewRenderPass = 1;
+		}
+	}
 	SDL_ReleaseGPUTexture(
 		renderer->device,
 		handle->texture
@@ -3076,6 +3203,12 @@ static SDLGPU_TextureHandle* SDLGPU_INTERNAL_CreateTextureWithHandle(
 	textureHandle->texture = texture;
 	textureHandle->createInfo = textureCreateInfo;
 	textureHandle->boundAsRenderTarget = 0;
+	textureHandle->hasValidDepthContents = 0;
+	textureHandle->hasValidStencilContents = 0;
+	textureHandle->pendingDepthClear = 0;
+	textureHandle->pendingStencilClear = 0;
+	textureHandle->pendingClearDepth = 1.0f;
+	textureHandle->pendingClearStencil = 0;
 #ifdef SDL_PLATFORM_ANDROID
 	SDL_SetAtomicInt(&textureHandle->hasBeenSampled, 0);
 #endif
